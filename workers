@@ -1,0 +1,2743 @@
+// =====================================================
+// Telegram 客服机器人 — 私聊 + 群聊版（Cloudflare Workers + D1）
+// 消息映射 1 年 TTL；客户资料/配置永久保留
+// 🚀 部署后请在 D1 控制台执行一次（加速清理）：
+//   CREATE INDEX IF NOT EXISTS idx_kv_expire ON kv(expire);
+// =====================================================
+
+let TOKEN, OWNER_ID, BOT_USERNAME, DB, CURRENT_CTX, CURRENT_ORIGIN, INTERNAL_SECRET;
+const TTL_1Y = 60 * 60 * 24 * 365;  // 一年（秒）
+
+export default {
+  async fetch(request, env, ctx) {
+    TOKEN = env.TOKEN;
+    OWNER_ID = env.OWNER_ID ? parseInt(env.OWNER_ID) : 0;
+    BOT_USERNAME = (env.BOT_USERNAME || "").toLowerCase();
+    DB = env.DB;
+    CURRENT_CTX = ctx;
+
+    const url = new URL(request.url);
+    CURRENT_ORIGIN = url.origin;              // ★ 修复：origin 在最入口就设置（原本只在接力分支里设）
+    const pathname = url.pathname;
+    const secret = env.WEBHOOK_SECRET || env.TOKEN;
+    INTERNAL_SECRET = secret;                 // ★ 修复：内部接力用的 secret（原本用 TOKEN，会被 403）
+
+    if (request.method === "OPTIONS") return new Response("OK");
+
+    // ★ 1. 先拦截内部接力接口（必须放在最前面）
+    if (pathname === "/api/broadcast_loop") {
+      if (request.headers.get("X-Internal-Token") !== secret) {
+        return new Response("forbidden", { status: 403 });
+      }
+      ctx.waitUntil(runBroadcastLoop(url.origin, env, ctx));
+      return new Response("OK", { status: 200 });
+    }
+
+    // ★ 2. 再处理正常的 Telegram Webhook 请求
+    if (request.method !== "POST") return new Response("OK", { status: 200 });
+    try {
+      const update = await request.json();
+      await handleUpdate(update);
+    } catch (err) {
+      if (OWNER_ID && TOKEN) {
+        try { await send(OWNER_ID, "❌ CF 错误: " + err.toString()); } catch (e) {}
+      }
+    }
+    return new Response("OK", { status: 200 });
+  },
+
+  async scheduled(event, env, ctx) {
+    TOKEN = env.TOKEN;
+    OWNER_ID = env.OWNER_ID ? parseInt(env.OWNER_ID) : 0;
+    BOT_USERNAME = (env.BOT_USERNAME || "").toLowerCase();
+    DB = env.DB;
+
+    try { await cronCleanupExpired(); } catch (e) {}
+  }
+};
+
+// ==================== D1 兼容层（替代 KV） ====================
+async function getRaw(k) {
+  const row = await DB.prepare("SELECT v, expire FROM kv WHERE k = ?").bind(k).first();
+  if (!row) return null;
+  if (row.expire && row.expire < Date.now()) {
+    try { await DB.prepare("DELETE FROM kv WHERE k = ?").bind(k).run(); } catch (e) {}
+    return null;
+  }
+  return row.v;
+}
+async function setRaw(k, v, ttlSeconds) {
+  const expire = ttlSeconds ? Date.now() + ttlSeconds * 1000 : null;
+  await DB.prepare(
+    "INSERT INTO kv (k, v, expire) VALUES (?, ?, ?) " +
+    "ON CONFLICT(k) DO UPDATE SET v = excluded.v, expire = excluded.expire"
+  ).bind(k, v, expire).run();
+}
+async function deleteRaw(k) {
+  await DB.prepare("DELETE FROM kv WHERE k = ?").bind(k).run();
+}
+const KV = {
+  async get(k) { return await getRaw(k); },
+  async put(k, v, opts) {
+    const ttl = (opts && opts.expirationTtl) ? opts.expirationTtl : null;
+    await setRaw(k, v, ttl);
+  },
+  async delete(k) { await deleteRaw(k); }
+};
+async function cronCleanupExpired() {
+  try {
+    await DB.prepare("DELETE FROM kv WHERE expire IS NOT NULL AND expire < ?")
+            .bind(Date.now()).run();
+  } catch (e) {}
+}
+// ==========================================================
+
+// ==================== 1. 基础 API ====================
+async function tg(method, data) {
+  return await fetch("https://api.telegram.org/bot" + TOKEN + "/" + method, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data)
+  });
+}
+
+async function send(chatId, text, extra) {
+  const d = { chat_id: chatId, text: text };
+  if (extra) Object.assign(d, extra);
+  return await tg("sendMessage", d);
+}
+
+async function copyMsg(chatId, fromChatId, messageId, extra) {
+  const d = {
+    chat_id: parseInt(chatId),
+    from_chat_id: parseInt(fromChatId),
+    message_id: parseInt(messageId)
+  };
+  if (extra) Object.assign(d, extra);
+  return await tg("copyMessage", d);
+}
+
+async function editMsg(chatId, messageId, text, keyboard) {
+  const r = await tg("editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    text: text,
+    parse_mode: "HTML",
+    reply_markup: { inline_keyboard: keyboard || [] }
+  });
+  const o = await r.json();
+  if (o.ok) return true;
+  if (o.description && o.description.includes("message is not modified")) return true;
+  return false;
+}
+
+async function editMarkup(chatId, messageId, keyboard) {
+  return await tg("editMessageReplyMarkup", {
+    chat_id: chatId,
+    message_id: messageId,
+    reply_markup: { inline_keyboard: keyboard || [] }
+  });
+}
+
+async function answerCb(id, text) {
+  const d = { callback_query_id: id };
+  if (text) d.text = text;
+  return await tg("answerCallbackQuery", d);
+}
+
+// ==================== 2. 数据读写 ====================
+async function getProp(k, def) {
+  try {
+    const v = await KV.get(k);
+    if (v == null) return def;
+    return JSON.parse(v);
+  } catch (e) {
+    return def;
+  }
+}
+async function setProp(k, v) {
+  await KV.put(k, JSON.stringify(v));
+}
+
+async function getNodes() { return await getProp("NODES", []); }
+async function saveNodes(l) { await setProp("NODES", l); }
+
+async function getNode(id, list) {
+  const l = list || await getNodes();
+  for (const item of l) if (item.id === id) return item;
+  return null;
+}
+
+async function getMenu() {
+  return await getProp("MENU", { welcomeNodeIds: [], replyKeyboardIds: [], autoReplies: [] });
+}
+async function saveMenu(m) { await setProp("MENU", m); }
+
+async function getBlacklist() { return await getProp("BLACKLIST", []); }
+async function saveBlacklist(l) { await setProp("BLACKLIST", l); }
+async function isBlacklisted(uid) {
+  const list = await getBlacklist();
+  return list.some(x => x.userId == uid);
+}
+
+async function getBBL() { return await getProp("BLACK_BLACKLIST", []); }
+async function saveBBL(l) { await setProp("BLACK_BLACKLIST", l); }
+async function isBBL(uid) {
+  if (!uid) return false;
+  if (String(uid) === String(OWNER_ID)) return false;
+  const list = await getBBL();
+  return list.some(x => String(x.userId) === String(uid));
+}
+
+async function getVerifyConfig() { return await getProp("VERIFY_CONFIG", null); }
+async function saveVerifyConfig(c) { await setProp("VERIFY_CONFIG", c); }
+
+async function getClientProfile(uid) { return await getProp("PROFILE_" + uid, null); }
+async function saveClientProfile(uid, p) { await setProp("PROFILE_" + uid, p); }
+async function getProfileMsgId(uid) { return await KV.get("PROFILE_MSG_" + uid); }
+async function saveProfileMsgId(uid, mid) { await KV.put("PROFILE_MSG_" + uid, mid.toString()); }
+
+async function getGroupProfile(gid) { return await getProp("GROUP_" + gid, null); }
+async function saveGroupProfile(gid, p) { await setProp("GROUP_" + gid, p); }
+async function getGroupProfileMsgId(gid) { return await KV.get("GROUP_PROFILE_MSG_" + gid); }
+async function saveGroupProfileMsgId(gid, mid) { await KV.put("GROUP_PROFILE_MSG_" + gid, mid.toString()); }
+
+async function getSession(chatId) { return await getProp("SESSION_" + chatId, null); }
+async function setSession(chatId, nodeId) {
+  await KV.put("SESSION_" + chatId, JSON.stringify({ nodeId: nodeId }), { expirationTtl: 3600 });
+}
+async function clearSession(chatId) { await KV.delete("SESSION_" + chatId); }
+
+async function getAdminInput(chatId) { return await getProp("ADMIN_INPUT_" + chatId, null); }
+async function setAdminInput(chatId, action, params, back) {
+  await KV.put("ADMIN_INPUT_" + chatId, JSON.stringify({
+    action: action,
+    params: params || {},
+    back: back || { view: "main" }
+  }), { expirationTtl: 3600 });
+}
+async function clearAdminInput(chatId) { await KV.delete("ADMIN_INPUT_" + chatId); }
+
+// ==================== 3. 通用工具 ====================
+function matchKeywords(text, keywords, matchType) {
+  if (!text || !keywords || !keywords.length) return false;
+  const t = String(text).trim().toLowerCase();
+  for (const kw of keywords) {
+    const k = (kw || "").trim().toLowerCase();
+    if (!k) continue;
+    if (matchType === "exact" ? t === k : t.includes(k)) return true;
+  }
+  return false;
+}
+
+function formatDate(iso) {
+  if (!iso) return "未知";
+  const d = new Date(iso);
+  return d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" +
+    ("0" + d.getDate()).slice(-2) + " " +
+    ("0" + d.getHours()).slice(-2) + ":" + ("0" + d.getMinutes()).slice(-2);
+}
+
+function nodesListText(l) {
+  if (!l.length) return "（暂无节点）";
+  return l.map((n, i) => (i + 1) + ". " + n.name + "  →  " + n.id).join("\n");
+}
+
+function parseButtonText(text) {
+  const lines = text.split("\n");
+  const kb = [];
+  for (const line of lines) {
+    const l = line.trim();
+    if (!l) continue;
+    const parts = l.split("&&");
+    const row = [];
+    for (let p of parts) {
+      p = p.trim();
+      const ld = p.lastIndexOf("-");
+      if (ld > 0) {
+        const bt = p.substring(0, ld).trim();
+        const url = p.substring(ld + 1).trim();
+        if (bt && url && /^https?:\/\//.test(url)) row.push({ text: bt, url: url });
+      }
+    }
+    if (row.length) kb.push(row);
+  }
+  return kb;
+}
+function parseLayout(str, def) {
+  const s = String(str || def || "1");
+  if (s.includes(",")) {
+    const layout = s.split(",").map(p => parseInt(p.trim())).filter(n => n > 0);
+    return layout.length ? layout : [parseInt(def) || 1];
+  } else {
+    const num = parseInt(s);
+    return [isNaN(num) || num < 1 ? (parseInt(def) || 1) : num];
+  }
+}
+
+function applyLayout(items, layout) {
+  const rows = [];
+  if (layout.length === 1) {
+    const per = layout[0];
+    for (let i = 0; i < items.length; i += per) rows.push(items.slice(i, i + per));
+  } else {
+    let idx = 0;
+    for (const cnt of layout) {
+      const row = [];
+      for (let c = 0; c < cnt && idx < items.length; c++) row.push(items[idx++]);
+      if (row.length) rows.push(row);
+    }
+    const lastPer = layout[layout.length - 1];
+    while (idx < items.length) {
+      const row2 = [];
+      for (let c2 = 0; c2 < lastPer && idx < items.length; c2++) row2.push(items[idx++]);
+      if (row2.length) rows.push(row2);
+    }
+  }
+  return rows;
+}
+
+function isBotMentioned(msg, text) {
+  if (!text) return false;
+  if (String(text).toLowerCase().includes("@" + BOT_USERNAME)) return true;
+  const ents = msg.entities || msg.caption_entities || [];
+  for (const e of ents) {
+    if (e.type === "mention") {
+      const m = text.substring(e.offset, e.offset + e.length).toLowerCase();
+      if (m === "@" + BOT_USERNAME) return true;
+    }
+  }
+  return false;
+}
+
+function stripBotMention(text) {
+  if (!text) return "";
+  const re = new RegExp("@" + BOT_USERNAME, "ig");
+  return text.replace(re, "").replace(/^[,\s，、]+/, "").trim();
+}
+
+async function getBotId() {
+  const c = await KV.get("BOT_ID");
+  if (c) return parseInt(c);
+  try {
+    const res = await tg("getMe", {});
+    const obj = await res.json();
+    if (obj.ok) {
+      await KV.put("BOT_ID", obj.result.id.toString());
+      return obj.result.id;
+    }
+  } catch (e) {}
+  return 0;
+}
+
+async function isBotTriggered(msg, text) {
+  if (isBotMentioned(msg, text)) return true;
+  if (msg.reply_to_message && msg.reply_to_message.from) {
+    const botId = await getBotId();
+    if (botId && String(msg.reply_to_message.from.id) === String(botId)) return true;
+  }
+  return false;
+}
+
+function buildColorKeyboard(prefix) {
+  return [
+    [{ text: "⚪ 默认", callback_data: prefix + "default" }, { text: "🔵 蓝色", callback_data: prefix + "primary" }],
+    [{ text: "🟢 绿色", callback_data: prefix + "success" }, { text: "🔴 红色", callback_data: prefix + "danger" }],
+    [{ text: "❌ 取消", callback_data: "adm:cancel" }]
+  ];
+}
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// ==================== 4. 客户资料卡 ====================
+async function buildClientProfileText(user) {
+  const uid = user.id;
+  const fn = user.first_name || "";
+  const ln = user.last_name || "";
+  const un = user.username ? "@" + user.username : "未设置";
+  const full = (fn + (ln ? " " + ln : "")).trim();
+  const p = await getClientProfile(uid);
+  const phone = p && p.phone ? p.phone : "未共享";
+
+  let t = "<b>📋 客户资料卡</b>\n\n";
+  t += "👤 姓名：" + full + "\n";
+  t += "🆔 用户ID：<code>" + uid + "</code>\n";
+  t += "📱 用户名：" + un + "\n";
+  t += "📞 手机号：" + phone + "\n";
+  t += "💬 消息数：" + (p ? p.msgCount : 0) + "\n";
+  if (p && p.firstSeen) t += "🕐 首次联系：" + formatDate(p.firstSeen) + "\n";
+  if (p && p.changes && p.changes.length) {
+    t += "\n<b>📝 资料变更：</b>\n";
+    p.changes.forEach((c, i) => { t += (i + 1) + ". " + c + "\n"; });
+  }
+  if (await isBlacklisted(uid)) t += "\n<b>🚫 该用户已在黑名单</b>\n";
+  t += "\n📌 回复此消息即可与客户对话";
+  return t;
+}
+
+async function getProfileReplyMarkup(userId) {
+  const banned = await isBlacklisted(userId);
+  return {
+    inline_keyboard: [[
+      banned
+        ? { text: "✅ 取消拉黑", callback_data: "unban:" + userId }
+        : { text: "🚫 拉黑该客户", callback_data: "ban:" + userId }
+    ]]
+  };
+}
+
+async function refreshProfileCard(userId, chatId, messageId) {
+  const p = await getClientProfile(userId);
+  if (!p) return;
+  const userObj = {
+    id: userId,
+    first_name: p.firstName || "",
+    last_name: p.lastName || "",
+    username: (p.username || "").replace(/^@/, "")
+  };
+  const text = await buildClientProfileText(userObj);
+  const markup = await getProfileReplyMarkup(userId);
+  try {
+    await editMsg(chatId, messageId, text, markup.inline_keyboard);
+  } catch (e) {}
+}
+
+async function sendOrUpdateProfile(user) {
+  const uid = user.id;
+  const fn = user.first_name || "";
+  const ln = user.last_name || "";
+  const un = user.username ? "@" + user.username : "未设置";
+  const old = await getClientProfile(uid);
+  const changes = [];
+
+  if (old) {
+    if (old.firstName !== fn || old.lastName !== ln) {
+      const o = ((old.firstName || "") + (old.lastName ? " " + old.lastName : "")).trim();
+      const n = (fn + (ln ? " " + ln : "")).trim();
+      changes.push("👤 " + o + " → " + n);
+    }
+    if (old.username !== un) changes.push("📱 " + old.username + " → " + un);
+  }
+
+  const np = {
+    firstName: fn, lastName: ln, username: un,
+    phone: old ? old.phone : null,
+    msgCount: (old ? old.msgCount : 0) + 1,
+    changes: changes.length ? changes : (old ? old.changes : []),
+    firstSeen: old ? old.firstSeen : new Date().toISOString(),
+    lastSeen: new Date().toISOString()
+  };
+  await saveClientProfile(uid, np);
+
+  const text = await buildClientProfileText(user);
+  const markup = await getProfileReplyMarkup(uid);
+  const oldMid = await getProfileMsgId(uid);
+
+  if (oldMid) {
+    const ok = await editMsg(OWNER_ID, parseInt(oldMid), text, markup.inline_keyboard);
+    if (!ok) {
+      const r = await tg("sendMessage", {
+        chat_id: OWNER_ID, text: text, parse_mode: "HTML", reply_markup: markup
+      });
+      const o2 = await r.json();
+      if (o2.ok) {
+        try { await KV.delete(oldMid.toString()); } catch (e) {}
+        try { await KV.delete("USER_" + oldMid); } catch (e) {}
+        await saveProfileMsgId(uid, o2.result.message_id);
+        await KV.put(o2.result.message_id.toString(), String(uid), { expirationTtl: TTL_1Y });
+        await KV.put("USER_" + o2.result.message_id, String(uid), { expirationTtl: TTL_1Y });
+      }
+    } else {
+      await KV.put(oldMid.toString(), String(uid), { expirationTtl: TTL_1Y });
+      await KV.put("USER_" + oldMid, String(uid), { expirationTtl: TTL_1Y });
+    }
+  } else {
+    const r2 = await tg("sendMessage", {
+      chat_id: OWNER_ID, text: text, parse_mode: "HTML", reply_markup: markup
+    });
+    const o3 = await r2.json();
+    if (o3.ok) {
+      await saveProfileMsgId(uid, o3.result.message_id);
+      await KV.put(o3.result.message_id.toString(), String(uid), { expirationTtl: TTL_1Y });
+      await KV.put("USER_" + o3.result.message_id, String(uid), { expirationTtl: TTL_1Y });
+    }
+  }
+}
+
+// ==================== 4.5 群组资料卡 ====================
+async function buildGroupProfileText(chat) {
+  const gid = chat.id;
+  const title = chat.title || "未命名群";
+  const un = chat.username ? "@" + chat.username : "未设置";
+  const p = await getGroupProfile(gid);
+  let t = "<b>👥 群组资料卡</b>\n\n";
+  t += "👥 群名：" + title + "\n";
+  t += "🆔 群ID：<code>" + gid + "</code>\n";
+  t += "📱 群用户名：" + un + "\n";
+  t += "💬 消息数：" + (p ? p.msgCount : 0) + "\n";
+  if (p && p.firstSeen) t += "🕐 首次联系：" + formatDate(p.firstSeen) + "\n";
+  if (p && p.lastFrom) t += "🙋 最近发言：" + p.lastFrom + "\n";
+  t += "\n📌 回复此消息即可发到群里";
+  return t;
+}
+
+async function sendOrUpdateGroupProfile(chat, from) {
+  const gid = chat.id;
+  const title = chat.title || "未命名群";
+  const un = chat.username ? "@" + chat.username : "未设置";
+  const old = await getGroupProfile(gid);
+  const changes = [];
+
+  if (old) {
+    if (old.title !== title) changes.push("👥 " + old.title + " → " + title);
+    if (old.username !== un) changes.push("📱 " + old.username + " → " + un);
+  }
+  const fromName = from ? ((from.first_name || "") + (from.last_name ? " " + from.last_name : "")).trim() : "";
+  const np = {
+    title: title, username: un,
+    msgCount: (old ? old.msgCount : 0) + 1,
+    changes: changes.length ? changes : (old ? old.changes : []),
+    firstSeen: old ? old.firstSeen : new Date().toISOString(),
+    lastSeen: new Date().toISOString(),
+    lastFrom: fromName || (old ? old.lastFrom : "")
+  };
+  await saveGroupProfile(gid, np);
+
+  const text = await buildGroupProfileText(chat);
+  const oldMid = await getGroupProfileMsgId(gid);
+
+  if (oldMid) {
+    const ok = await editMsg(OWNER_ID, parseInt(oldMid), text);
+    if (!ok) {
+      const r = await tg("sendMessage", { chat_id: OWNER_ID, text: text, parse_mode: "HTML" });
+      const o2 = await r.json();
+      if (o2.ok) {
+        try { await KV.delete("GROUPCHAT_" + oldMid); } catch (e) {}
+        await saveGroupProfileMsgId(gid, o2.result.message_id);
+        await KV.put("GROUPCHAT_" + o2.result.message_id, String(gid), { expirationTtl: TTL_1Y });
+      }
+    } else {
+      await KV.put("GROUPCHAT_" + oldMid, String(gid), { expirationTtl: TTL_1Y });
+    }
+  } else {
+    const r2 = await tg("sendMessage", { chat_id: OWNER_ID, text: text, parse_mode: "HTML" });
+    const o3 = await r2.json();
+    if (o3.ok) {
+      await saveGroupProfileMsgId(gid, o3.result.message_id);
+      await KV.put("GROUPCHAT_" + o3.result.message_id, String(gid), { expirationTtl: TTL_1Y });
+    }
+  }
+}
+
+// ==================== 5. 欢迎语 & ReplyKeyboard ====================
+async function buildWelcomeKeyboard(ids) {
+  const menu = await getMenu();
+  const layout = parseLayout(menu.welcomeLayout, "1");
+  const items = [];
+  for (const id of ids) {
+    const n = await getNode(id);
+    if (n) items.push({ text: n.name, callback_data: "entry:" + n.id, style: n.style || undefined });
+  }
+  return applyLayout(items, layout);
+}
+
+async function sendWelcome(chatId) {
+  const baseChat = await KV.get("WELCOME_CHAT_ID");
+  const baseMsgId = await KV.get("WELCOME_MESSAGE_ID");
+  const menu = await getMenu();
+  const ids = menu.welcomeNodeIds || [];
+
+  if (baseChat && baseMsgId) {
+    const r = await copyMsg(chatId, baseChat, baseMsgId);
+    let o;
+    try { o = await r.json(); } catch (e) { o = { ok: false }; }
+    if (o.ok) {
+      const mid = o.result.message_id;
+      if (ids.length) await editMarkup(chatId, mid, await buildWelcomeKeyboard(ids));
+      return;
+    }
+  }
+  await tg("sendMessage", {
+    chat_id: chatId,
+    text: "✨ 欢迎联系客服！请点击下方按钮：",
+    reply_markup: { inline_keyboard: await buildWelcomeKeyboard(ids) }
+  });
+}
+
+async function sendGroupWelcome(chatId, from, replyToMsgId = 0) {
+  const baseChat = await KV.get("WELCOME_CHAT_ID");
+  const baseMsgId = await KV.get("WELCOME_MESSAGE_ID");
+  const menu = await getMenu();
+  const ids = menu.welcomeNodeIds || [];
+  const kb = ids.length ? await buildWelcomeKeyboard(ids) : [];
+  const name = (from && from.first_name) ? from.first_name : "朋友";
+
+  if (baseChat && baseMsgId) {
+    const extra = {};
+    if (kb.length) extra.reply_markup = { inline_keyboard: kb };
+    if (replyToMsgId) extra.reply_to_message_id = replyToMsgId;
+    const r = await copyMsg(chatId, baseChat, baseMsgId, extra);
+    let o;
+    try { o = await r.json(); } catch (e) { o = { ok: false }; }
+    if (o.ok) return;
+  }
+
+  const params = {
+    chat_id: chatId,
+    text: "✨ 您好 " + name + "！请点击下方按钮："
+  };
+  if (kb.length) params.reply_markup = { inline_keyboard: kb };
+  if (replyToMsgId) params.reply_to_message_id = replyToMsgId;
+
+  await tg("sendMessage", params);
+}
+
+async function showReplyKeyboard(chatId, noKeyboard) {
+  const menu = await getMenu();
+  const ids = menu.replyKeyboardIds || [];
+  if (!ids.length) return;
+
+  const hint = menu.replyKeyboardHint || "请选择您需要的服务：";
+  const d = { chat_id: chatId, text: hint };
+
+  if (!noKeyboard) {
+    const layout = parseLayout(menu.replyKeyboardLayout, "3");
+    const items = [];
+    for (const id of ids) {
+      const n = await getNode(id);
+      if (n) items.push({ text: n.name });
+    }
+    const rows = applyLayout(items, layout);
+    d.reply_markup = { keyboard: rows, resize_keyboard: true };
+  }
+  await tg("sendMessage", d);
+}
+
+// ==================== 6. 节点系统 ====================
+async function buildNodeButtons(node) {
+  const menu = await getMenu();
+  const layout = parseLayout(menu.nodeLayout, "2");
+  const items = [];
+  (node.buttons || []).forEach((b, i) => {
+    if (b.type === "url") {
+      items.push({ text: b.text, url: b.url, style: b.style || undefined });
+    } else {
+      items.push({ text: b.text, callback_data: "node:" + node.id + ":" + i, style: b.style || undefined });
+    }
+  });
+  return applyLayout(items, layout);
+}
+
+async function sendNode(chatId, node, replyToMsgId = 0) {
+    const reps = node.replies || [];
+    const kb = await buildNodeButtons(node);
+    if (!reps.length) return;
+    for (let i = 0; i < reps.length; i++) {
+        const r = reps[i];
+        const extra = {};
+        if (replyToMsgId && i === 0) {
+            extra.reply_to_message_id = replyToMsgId;
+        }
+        if (i === reps.length - 1 && kb.length) extra.reply_markup = { inline_keyboard: kb };
+        await copyMsg(chatId, r.chat_id, r.message_id, extra);
+    }
+}
+
+async function jumpToNode(chatId, nodeId, replyToMsgId = 0) {
+    if (!nodeId) { await clearSession(chatId); return; }
+    const n = await getNode(nodeId);
+    if (!n) { await clearSession(chatId); return; }
+    await sendNode(chatId, n, replyToMsgId);
+  const hasBranch = (n.buttons || []).some(b => b.type === "node");
+  if (hasBranch) await setSession(chatId, nodeId);
+  else await clearSession(chatId);
+}
+
+async function handleAutoReplyFlow(chatId, text, replyToMsgId = 0) {
+  if (!text) return false;
+  const menu = await getMenu();
+  for (const a of (menu.autoReplies || [])) {
+    if (!a.nodeId) continue;
+    if (matchKeywords(text, [a.keyword], a.matchType || "contains")) {
+      await jumpToNode(chatId, a.nodeId, replyToMsgId);
+      return true;
+    }
+  }
+  return false;
+}
+
+async function handleNodeFlow(chatId, text, replyToMsgId = 0) {
+  const s = await getSession(chatId);
+  if (s) {
+    const cur = await getNode(s.nodeId);
+    if (cur && cur.buttons) {
+      for (const b of cur.buttons) {
+        if (b.type !== "node") continue;
+        if (!b.keywords || !b.keywords.length) continue;
+        if (matchKeywords(text, b.keywords, b.matchType || "contains")) {
+          await jumpToNode(chatId, b.targetNodeId, replyToMsgId);
+          return true;
+        }
+      }
+    }
+    await clearSession(chatId);
+  }
+
+  const nodes = await getNodes();
+  for (const n of nodes) {
+    if (!n.entryKeywords || !n.entryKeywords.length) continue;
+    if (matchKeywords(text, n.entryKeywords, n.entryMatchType || "contains")) {
+      await jumpToNode(chatId, n.id, replyToMsgId);
+      return true;
+    }
+  }
+
+  const menu = await getMenu();
+  for (const id of (menu.replyKeyboardIds || [])) {
+    const n2 = await getNode(id);
+    if (n2 && n2.name === text) {
+      await jumpToNode(chatId, n2.id, replyToMsgId);
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// ==================== 7. 回调处理 ====================
+async function handleProfileBanCallback(cb) {
+  const data = cb.data || "";
+  const fromId = cb.from.id;
+  const msg = cb.message;
+  const chatId = msg.chat.id;
+  const messageId = msg.message_id;
+  const parts = data.split(":");
+  const action = parts[0];
+  const targetUserId = parseInt(parts[1]);
+
+  if (String(fromId) !== String(OWNER_ID)) {
+    return await answerCb(cb.id, "⚠️ 无权操作");
+  }
+  if (isNaN(targetUserId)) {
+    return await answerCb(cb.id, "❌ 用户ID无效");
+  }
+
+  const list = await getBlacklist();
+  const already = list.some(x => x.userId == targetUserId);
+
+  if (action === "ban") {
+    if (already) {
+      await answerCb(cb.id, "该用户已在黑名单中");
+    } else {
+      const p = await getClientProfile(targetUserId);
+      const name = p ? ((p.firstName || "") + (p.lastName ? " " + p.lastName : "")).trim() : "";
+      list.push({
+        userId: targetUserId,
+        name: name || "未知",
+        username: p ? (p.username || "") : "",
+        addedAt: new Date().toISOString()
+      });
+      await saveBlacklist(list);
+      await answerCb(cb.id, "✅ 已拉黑该客户");
+    }
+  } else if (action === "unban") {
+    if (!already) {
+      await answerCb(cb.id, "该用户不在黑名单中");
+    } else {
+      const nl = list.filter(x => x.userId != targetUserId);
+      await saveBlacklist(nl);
+      await answerCb(cb.id, "✅ 已取消拉黑");
+    }
+  }
+
+  await refreshProfileCard(targetUserId, chatId, messageId);
+}
+
+async function handleCallbackQuery(cb) {
+  const data = cb.data || "";
+  const chatId = cb.message.chat.id;
+
+if (data.startsWith("gbtn:")) {
+  await handleGuestButtonToggle(cb);
+  return;
+}
+if (data.startsWith("ban:") || data.startsWith("unban:")) {
+  await handleProfileBanCallback(cb);
+  return;
+}
+if (data.startsWith("node:")) {
+  await answerCb(cb.id);
+  const p = data.split(":");
+  const n = await getNode(p[1]);
+  const bi = parseInt(p[2]);
+  if (n && n.buttons && n.buttons[bi]) {
+    const b = n.buttons[bi];
+    if (b.type === "node") await jumpToNode(chatId, b.targetNodeId);
+  }
+  return;
+}
+if (data.startsWith("entry:")) {
+  await answerCb(cb.id);
+  await jumpToNode(chatId, data.substring(6));
+  return;
+}
+  if (data.startsWith("adm:")) {
+    if (cb.from.id != OWNER_ID) return await answerCb(cb.id);
+    await answerCb(cb.id);
+    return await handleAdminCallback(cb);
+  }
+  await answerCb(cb.id);
+}
+
+// ==================== 8. 管理面板：渲染 ====================
+async function pushMenu(chatId, view, params) {
+  params = params || {};
+  const oldId = await KV.get("ADMIN_CARD_" + chatId);
+  if (oldId) {
+    try { await tg("deleteMessage", { chat_id: chatId, message_id: parseInt(oldId) }); } catch (e) {}
+    await KV.delete("ADMIN_CARD_" + chatId);
+  }
+  const r = await send(chatId, "⏳");
+  const o = await r.json();
+  if (!o.ok) return;
+  const newId = o.result.message_id;
+  await KV.put("ADMIN_CARD_" + chatId, newId.toString(), { expirationTtl: 3600 });
+  return await renderView(chatId, newId, view, params);
+}
+async function openCard(chatId, view, params) {
+  return await pushMenu(chatId, view, params);
+}
+async function deleteAdminCard(chatId) {
+  const oldId = await KV.get("ADMIN_CARD_" + chatId);
+  if (oldId) {
+    try { await tg("deleteMessage", { chat_id: chatId, message_id: parseInt(oldId) }); } catch (e) {}
+    await KV.delete("ADMIN_CARD_" + chatId);
+  }
+}
+
+async function renderView(chatId, msgId, view, params) {
+  params = params || {};
+  if (view === "main") return await renderMain(chatId, msgId);
+  if (view === "nodes") return await renderNodes(chatId, msgId);
+  if (view === "node") return await renderNode(chatId, msgId, params.nodeId);
+  if (view === "node_del") return await renderNodeDel(chatId, msgId, params.nodeId);
+  if (view === "btn_add") return await renderBtnAdd(chatId, msgId, params.nodeId);
+  if (view === "menu") return await renderMenu(chatId, msgId);
+  if (view === "menu_welcome") return await renderMenuWelcome(chatId, msgId);
+  if (view === "menu_kb") return await renderMenuKb(chatId, msgId);
+  if (view === "menu_layout") return await renderMenuLayout(chatId, msgId);
+  if (view === "menu_node_layout") return await renderMenuNodeLayout(chatId, msgId);
+  if (view === "menu_kb_layout") return await renderMenuKbLayout(chatId, msgId);
+  if (view === "auto") return await renderAuto(chatId, msgId);
+  if (view === "bl") return await renderBl(chatId, msgId);
+  if (view === "bbl") return await renderBbl(chatId, msgId);
+  if (view === "verify") return await renderVerify(chatId, msgId);
+  if (view === "verify_pick_node") return await renderVerifyPickNode(chatId, msgId);
+  if (view === "failseq") return await renderFailseq(chatId, msgId);
+  if (view === "send") return await renderSend(chatId, msgId);
+  if (view === "guest") return await renderGuest(chatId, msgId);
+  if (view === "guest_logs") return await renderGuestLogs(chatId, msgId);
+  return await renderMain(chatId, msgId);
+}
+
+async function renderMain(chatId, msgId) {
+  const t = "🛠 <b>管理面板</b>\n\n" +
+    "📦 节点：" + (await getNodes()).length + "\n" +
+    "🚫 黑名单：" + (await getBlacklist()).length + " 人\n" +
+    "☠️ 超级黑名单：" + (await getBBL()).length + " 人";
+  const kb = [
+    [{ text: "⚙️ 设置欢迎语", callback_data: "adm:welcome_set" }, { text: "📦 节点管理", callback_data: "adm:nodes" }],
+    [{ text: "🔗 菜单配置", callback_data: "adm:menu" }, { text: "🤖 自动回复", callback_data: "adm:auto" }],
+    [{ text: "✅ 验证设置", callback_data: "adm:verify" }, { text: "💬 Guest 设置", callback_data: "adm:guest" }],
+    [{ text: "📜 Guest 日志", callback_data: "adm:guest_logs" }, { text: "🚫 黑名单", callback_data: "adm:bl" }],
+    [{ text: "☠️ 超级黑名单", callback_data: "adm:bbl" }, { text: "📤 主动发消息", callback_data: "adm:send" }]
+  ];
+  return await editMsg(chatId, msgId, t, kb);
+}
+
+async function renderNodes(chatId, msgId) {
+  const nodes = await getNodes();
+  const t = "📦 <b>节点管理</b>（" + nodes.length + " 个）\n\n点节点查看编辑。";
+  const kb = [];
+  nodes.forEach(n => kb.push([{ text: "📌 " + n.name, callback_data: "adm:node:" + n.id }]));
+  kb.push([{ text: "➕ 新建节点", callback_data: "adm:node_new" }]);
+  kb.push([{ text: "🔙 返回主菜单", callback_data: "adm:main" }]);
+  return await editMsg(chatId, msgId, t, kb);
+}
+
+async function renderNode(chatId, msgId, nodeId) {
+  const n = await getNode(nodeId);
+  if (!n) return await renderNodes(chatId, msgId);
+
+  let t = "📌 <b>" + n.name + "</b>\n\n";
+  t += "🆔 <code>" + n.id + "</code>\n";
+  t += "🚪 入口关键词：" + ((n.entryKeywords || []).join("、") || "（无）") + "\n";
+  t += "💬 回复数：" + (n.replies || []).length + "\n";
+  t += "🔘 按钮数：" + (n.buttons || []).length + "\n";
+
+  if (n.buttons && n.buttons.length) {
+    t += "\n<b>按钮列表：</b>\n";
+    n.buttons.forEach((b, i) => {
+      const colorIcon = b.style === "primary" ? "🔵 " : b.style === "success" ? "🟢 " : b.style === "danger" ? "🔴 " : "⚪ ";
+      if (b.type === "url") {
+        t += (i + 1) + ". " + colorIcon + "🔗 " + b.text + " → " + b.url + "\n";
+      } else {
+        t += (i + 1) + ". " + colorIcon + "🔘 " + b.text + " → " + (b.targetNodeId || "?") +
+          (b.keywords && b.keywords.length ? "（kw:" + b.keywords.join("/") + "）" : "") + "\n";
+      }
+    });
+  }
+
+  const kb = [];
+  kb.push([{ text: "➕ 添加回复内容", callback_data: "adm:node_reply_add:" + nodeId }]);
+  (n.replies || []).forEach((_, i) => {
+    kb.push([{ text: "🗑 删除第 " + (i + 1) + " 条回复", callback_data: "adm:node_reply_del:" + nodeId + ":" + i }]);
+  });
+  kb.push([{ text: "➕ 添加按钮", callback_data: "adm:btn_add:" + nodeId }]);
+  (n.buttons || []).forEach((b, i) => {
+    kb.push([{ text: "🗑 删除按钮「" + b.text + "」", callback_data: "adm:btn_del:" + nodeId + ":" + i }]);
+  });
+  kb.push([{ text: "🚪 设置入口关键词", callback_data: "adm:entry:" + nodeId }]);
+  kb.push([{ text: "✏️ 改名字", callback_data: "adm:node_rename:" + nodeId },
+           { text: "🎨 改节点颜色", callback_data: "adm:node_style:" + nodeId }]);
+  kb.push([{ text: "❌ 删除节点", callback_data: "adm:node_del:" + nodeId }]);
+  kb.push([{ text: "🔙 返回列表", callback_data: "adm:nodes" }]);
+  return await editMsg(chatId, msgId, t, kb);
+}
+
+async function renderNodeDel(chatId, msgId, nodeId) {
+  const n = await getNode(nodeId);
+  if (!n) return await renderNodes(chatId, msgId);
+  const t = "⚠️ <b>确认删除节点？</b>\n\n节点：" + n.name + "\n\n删除后菜单里的引用也会清除。";
+  return await editMsg(chatId, msgId, t, [
+    [{ text: "✅ 确认删除", callback_data: "adm:node_del_yes:" + nodeId }],
+    [{ text: "❌ 取消", callback_data: "adm:node:" + nodeId }]
+  ]);
+}
+
+async function renderBtnAdd(chatId, msgId, nodeId) {
+  const n = await getNode(nodeId);
+  const t = "➕ <b>添加按钮</b>\n\n节点：" + (n ? n.name : "?") + "\n\n请选择按钮类型：";
+  return await editMsg(chatId, msgId, t, [
+    [{ text: "🔘 对话按钮（跳节点）", callback_data: "adm:btn_add_node:" + nodeId }],
+    [{ text: "🔗 链接按钮（外链）", callback_data: "adm:btn_add_url:" + nodeId }],
+    [{ text: "🔙 返回", callback_data: "adm:node:" + nodeId }]
+  ]);
+}
+
+async function renderMenu(chatId, msgId) {
+  const menu = await getMenu();
+  const t = "🔗 <b>菜单配置</b>\n\n" +
+    "📐 欢迎语布局：" + String(menu.welcomeLayout || "1") + "\n" +
+    "📐 节点布局：" + String(menu.nodeLayout || "2") + "\n" +
+    "📐 键盘布局：" + String(menu.replyKeyboardLayout || "3");
+  return await editMsg(chatId, msgId, t, [
+    [{ text: "📥 欢迎语内联按钮", callback_data: "adm:menu_welcome" }],
+    [{ text: "⌨️ 输入框键盘", callback_data: "adm:menu_kb" }],
+    [{ text: "📐 欢迎语按钮布局", callback_data: "adm:menu_layout" }],
+    [{ text: "📐 节点按钮布局", callback_data: "adm:menu_node_layout" }],
+    [{ text: "📐 键盘按钮布局", callback_data: "adm:menu_kb_layout" }],
+    [{ text: "🔙 返回主菜单", callback_data: "adm:main" }]
+  ]);
+}
+
+async function renderMenuWelcome(chatId, msgId) {
+  const menu = await getMenu();
+  const sel = menu.welcomeNodeIds || [];
+  const nodes = await getNodes();
+  const t = "📥 <b>欢迎语内联按钮</b>\n\n已选 " + sel.length + " 个\n\n点节点切换选中（✅ / ⬜）。";
+  const kb = [];
+  nodes.forEach(n => {
+    const on = sel.indexOf(n.id) >= 0;
+    kb.push([{ text: (on ? "✅ " : "⬜ ") + n.name, callback_data: "adm:menu_welcome_toggle:" + n.id }]);
+  });
+  kb.push([{ text: "🔙 返回", callback_data: "adm:menu" }]);
+  return await editMsg(chatId, msgId, t, kb);
+}
+
+async function renderMenuKb(chatId, msgId) {
+  const menu = await getMenu();
+  const sel = menu.replyKeyboardIds || [];
+  const hint = menu.replyKeyboardHint || "请选择您需要的服务：";
+  const nodes = await getNodes();
+  const t = "⌨️ <b>输入框键盘</b>\n\n💬 当前提示语：" + hint + "\n✅ 已选 " + sel.length + " 个\n\n点节点切换选中（✅ / ⬜）。";
+  const kb = [];
+  nodes.forEach(n => {
+    const on = sel.indexOf(n.id) >= 0;
+    kb.push([{ text: (on ? "✅ " : "⬜ ") + n.name, callback_data: "adm:menu_kb_toggle:" + n.id }]);
+  });
+  kb.push([{ text: "✏️ 修改提示语", callback_data: "adm:menu_kb_hint" }]);
+  kb.push([{ text: "🔙 返回", callback_data: "adm:menu" }]);
+  return await editMsg(chatId, msgId, t, kb);
+}
+
+async function renderMenuLayout(chatId, msgId) {
+  const cur = String((await getMenu()).welcomeLayout || "1");
+  const t = "📐 <b>欢迎语按钮布局</b>\n\n当前：" + cur + "\n\n输入方式：\n• 单个数字（如 <b>2</b>）→ 每行 2 个\n• 逗号分隔（如 <b>1,2,1</b>）→ 按行排，最后一行之后按最后数字继续\n\n只影响欢迎语内联按钮。";
+  return await editMsg(chatId, msgId, t, [
+    [{ text: "✏️ 修改布局", callback_data: "adm:menu_layout_edit" }],
+    [{ text: "🔙 返回", callback_data: "adm:menu" }]
+  ]);
+}
+
+async function renderMenuNodeLayout(chatId, msgId) {
+  const cur = String((await getMenu()).nodeLayout || "2");
+  const t = "📐 <b>节点按钮布局</b>\n\n当前：" + cur + "\n\n输入方式：\n• 单个数字（如 <b>2</b>）→ 每行 2 个\n• 逗号分隔（如 <b>1,2,2</b>）→ 按行排\n\n默认 2，影响节点里按钮的排列。";
+  return await editMsg(chatId, msgId, t, [
+    [{ text: "✏️ 修改布局", callback_data: "adm:menu_node_layout_edit" }],
+    [{ text: "🔙 返回", callback_data: "adm:menu" }]
+  ]);
+}
+
+async function renderMenuKbLayout(chatId, msgId) {
+  const cur = String((await getMenu()).replyKeyboardLayout || "3");
+  const t = "📐 <b>键盘按钮布局</b>\n\n当前：" + cur + "\n\n输入方式：\n• 单个数字（如 <b>3</b>）→ 每行 3 个\n• 逗号分隔（如 <b>2,3</b>）→ 按行排\n\n默认 3，影响输入框下方键盘的按钮排列。";
+  return await editMsg(chatId, msgId, t, [
+    [{ text: "✏️ 修改布局", callback_data: "adm:menu_kb_layout_edit" }],
+    [{ text: "🔙 返回", callback_data: "adm:menu" }]
+  ]);
+}
+
+async function renderAuto(chatId, msgId) {
+  const list = (await getMenu()).autoReplies || [];
+  let t = "🤖 <b>自动回复（关键词 → 节点）</b>\n\n当前 " + list.length + " 条\n\n";
+  if (list.length) {
+    for (const a of list) {
+      const n = await getNode(a.nodeId);
+      t += "• 「" + a.keyword + "」→ " + (n ? n.name : "?") + "\n";
+    }
+  } else t += "（暂无）";
+
+  const kb = [[{ text: "➕ 添加规则", callback_data: "adm:auto_add" }]];
+  list.forEach((a, i) => {
+    kb.push([{ text: "🗑 删除「" + a.keyword + "」", callback_data: "adm:auto_del:" + i }]);
+  });
+  kb.push([{ text: "🔙 返回主菜单", callback_data: "adm:main" }]);
+  return await editMsg(chatId, msgId, t, kb);
+}
+
+async function renderBl(chatId, msgId) {
+  const list = await getBlacklist();
+  let t = "🚫 <b>黑名单</b>（" + list.length + " 人）\n\n";
+  if (!list.length) t += "（暂无）";
+  else list.forEach((x, i) => {
+    t += (i + 1) + ". " + x.userId + (x.name && x.name !== "未知" ? " · " + x.name : "") + "\n";
+  });
+  const kb = [[{ text: "➕ 添加", callback_data: "adm:bl_add" }]];
+  list.forEach(x => kb.push([{ text: "🗑 移除 " + x.userId, callback_data: "adm:bl_del:" + x.userId }]));
+  kb.push([{ text: "🔙 返回主菜单", callback_data: "adm:main" }]);
+  return await editMsg(chatId, msgId, t, kb);
+}
+
+async function renderBbl(chatId, msgId) {
+  const list = await getBBL();
+  let t = "☠️ <b>超级黑名单</b>（" + list.length + " 人）\n\n这些客户消息会被完全丢弃。\n\n";
+  if (!list.length) t += "（暂无）";
+  else list.forEach((x, i) => {
+    t += (i + 1) + ". " + x.userId + (x.name && x.name !== "未知" ? " · " + x.name : "") + "\n";
+  });
+  const kb = [
+    [{ text: "➕ 添加", callback_data: "adm:bbl_add" }, { text: "⬆️ 从黑名单升级", callback_data: "adm:bbl_upgrade" }]
+  ];
+  list.forEach(x => kb.push([{ text: "🗑 移除 " + x.userId, callback_data: "adm:bbl_del:" + x.userId }]));
+  kb.push([{ text: "🔙 返回主菜单", callback_data: "adm:main" }]);
+  return await editMsg(chatId, msgId, t, kb);
+}
+
+async function renderVerify(chatId, msgId) {
+  const cfg = await getVerifyConfig() || {};
+  let passIds = cfg.pass_node_ids || [];
+  if (!passIds.length && cfg.pass_node) passIds = [cfg.pass_node];
+  const names = [];
+  for (const id of passIds) {
+    const n = await getNode(id);
+    names.push(n ? n.name : "（已删除）");
+  }
+  const passBtnText = names.length ? names.join("、") : "（未设置）";
+
+  const t = "✅ <b>验证设置</b>\n\n" +
+    "状态：" + (cfg.enabled ? "✅ 已开启" : "❌ 未开启") + "\n" +
+    "答案：" + (cfg.answer || "（未设置）") + "\n" +
+    "通过回复：" + (cfg.pass_msg || "（未设置，将用默认文案）") + "\n" +
+    "通过消息上的按钮：" + passBtnText + "\n" +
+    "兜底错误：" + (cfg.fail_msg || "（未设置）") + "\n" +
+    "错误序列：" + ((cfg.fail_msgs || []).length) + " 条";
+
+  const kb = [
+    [{ text: cfg.enabled ? "❌ 关闭验证" : "✅ 开启验证", callback_data: cfg.enabled ? "adm:verify_off" : "adm:verify_on" }],
+    [{ text: "✏️ 设置验证内容", callback_data: "adm:verify_set" }],
+    [{ text: "🎯 通过消息的按钮节点", callback_data: "adm:verify_pick_node" }],
+    [{ text: "📝 错误序列", callback_data: "adm:failseq" }],
+    [{ text: "🔙 返回主菜单", callback_data: "adm:main" }]
+  ];
+  return await editMsg(chatId, msgId, t, kb);
+}
+
+async function renderVerifyPickNode(chatId, msgId) {
+  const cfg = await getVerifyConfig() || {};
+  let sel = cfg.pass_node_ids || [];
+  if (!sel.length && cfg.pass_node) sel = [cfg.pass_node];
+  const nodes = await getNodes();
+  let t = "🎯 <b>通过消息上的按钮节点</b>\n\n";
+  t += "客户答对后 → 收到「通过回复」消息，<b>在该消息下方显示所选节点的按钮</b>。\n";
+  t += "客户点按钮 → 显示对应节点内容。\n\n";
+  t += "已选 " + sel.length + " 个，点节点切换（✅ / ⬜）。\n\n";
+  if (!nodes.length) t += "⚠️ 当前没有任何节点，请先去「📦 节点管理」建节点。";
+
+  const kb = [];
+  nodes.forEach(n => {
+    const mark = (sel.indexOf(n.id) >= 0) ? "✅ " : "⬜ ";
+    kb.push([{ text: mark + n.name, callback_data: "adm:verify_node_set:" + n.id }]);
+  });
+  kb.push([{ text: "❌ 清空（只发文字）", callback_data: "adm:verify_node_clear" }]);
+  kb.push([{ text: "🔙 返回", callback_data: "adm:verify" }]);
+  return await editMsg(chatId, msgId, t, kb);
+}
+
+async function renderFailseq(chatId, msgId) {
+  const list = (await getVerifyConfig() || {}).fail_msgs || [];
+  let t = "📝 <b>错误提示序列</b>\n\n当前 " + list.length + " 条\n\n";
+  if (!list.length) t += "（暂无）";
+  else list.forEach((x, i) => { t += (i + 1) + ". " + (x.preview || "[消息]") + "\n"; });
+  return await editMsg(chatId, msgId, t, [
+    [{ text: "➕ 添加一条", callback_data: "adm:failseq_add" }],
+    [{ text: "❌ 清空序列", callback_data: "adm:failseq_clear" }],
+    [{ text: "🔙 返回主菜单", callback_data: "adm:main" }]
+  ]);
+}
+
+async function renderSend(chatId, msgId) {
+  const target = await KV.get("MANUAL_TARGET");
+  let t = "📤 <b>主动发消息</b>\n\n";
+  if (target) {
+    t += "✅ <b>正在持续转发</b>\n\n🎯 目标 ID：<code>" + target + "</code>\n\n现在您发出的任意消息都会转发给该目标。\n点「⏹ 结束转发」停止。";
+    return await editMsg(chatId, msgId, t, [
+      [{ text: "🔁 更换目标", callback_data: "adm:send_start" }],
+      [{ text: "⏹ 结束转发", callback_data: "adm:send_end" }],
+      [{ text: "📢 全员广播（带按钮）", callback_data: "adm:bc_start" }],
+      [{ text: "🔙 返回主菜单", callback_data: "adm:main" }]
+    ]);
+  } else {
+    t += "尚未设置目标。\n\n设置后，您发送的任意消息都会<b>持续转发</b>给该目标，直到手动结束。";
+  return await editMsg(chatId, msgId, t, [
+    [{ text: "📨 设置转发目标", callback_data: "adm:send_start" }],
+    [{ text: "📢 全员广播（带按钮）", callback_data: "adm:bc_start" }],
+    [{ text: "🔙 返回主菜单", callback_data: "adm:main" }]
+  ]);
+}
+}
+
+// ==================== 8.5 Guest 模式：渲染 ====================
+async function renderGuest(chatId, msgId) {
+  const currentReply = await KV.get("GUEST_REPLY") || "（未设置 → 用户 @bot 无内容时直接推送给老板）";
+  const guestButtons = await getProp("GUEST_BUTTONS", []);
+  const guestLayout = await KV.get("GUEST_LAYOUT") || "1";
+  const logs = await getProp("GUEST_LOGS", []);
+  const media = await getProp("GUEST_MEDIA", null);
+
+  let t = "💬 <b>Guest 模式设置</b>\n\n";
+  t += "📝 当前文本：\n<code>" + currentReply + "</code>\n\n";
+  t += "🖼 多媒体：" + (media ? (media.type === "photo" ? "图片" : "视频") : "无") + "\n";
+  t += "📐 按钮布局：" + guestLayout + "\n";
+  t += "🔘 按钮数量：" + guestButtons.length + " 个\n";
+  t += "📊 累计触发：" + logs.length + " 次（最多保留 50 条）";
+
+  if (guestButtons.length) {
+    t += "\n\n<b>按钮列表：</b>\n";
+    guestButtons.forEach((b, i) => {
+      const colorIcon = b.style === "primary" ? "🔵 " : b.style === "success" ? "🟢 " : b.style === "danger" ? "🔴 " : "⚪ ";
+      t += (i + 1) + ". " + colorIcon + b.text + " → " + b.url + "\n";
+    });
+  }
+
+  const kb = [
+    [{ text: "✏️ 修改回复文本", callback_data: "adm:guest_edit_text" }],
+    [{ text: "🖼 设置多媒体（发图/视频）", callback_data: "adm:guest_media_set" }],
+    [{ text: "➕ 添加 URL 按钮", callback_data: "adm:guest_add_btn" },
+     { text: "📐 修改按钮布局", callback_data: "adm:guest_layout_edit" }]
+  ];
+  guestButtons.forEach((b, i) => {
+    kb.push([{ text: "🗑 删除按钮「" + b.text + "」", callback_data: "adm:guest_del_btn:" + i }]);
+  });
+  kb.push([{ text: "🔙 返回主菜单", callback_data: "adm:main" }]);
+  return await editMsg(chatId, msgId, t, kb);
+}
+
+async function renderGuestLogs(chatId, msgId) {
+  const logs = await getProp("GUEST_LOGS", []);
+  let t = "📜 <b>Guest 触发日志</b>（最近 " + logs.length + " 条）\n\n";
+  if (!logs.length) t += "（暂无记录）";
+  else {
+    logs.forEach((l, i) => {
+      t += "<b>" + (i + 1) + ".</b> " + (l.time || "") + "\n";
+      t += "👤 " + (l.userName || "") + " (" + (l.username || "") + ")\n";
+      t += "🆔 <code>" + (l.userId || "") + "</code>\n";
+      t += "👥 " + (l.chatTitle || "") + (l.chatUsername ? " " + l.chatUsername : "");
+      if (l.chatIsForum) t += " 🧵";
+      t += "\n";
+      t += "🆔 <code>" + (l.chatId || "") + "</code>";
+      t += "\n";
+      const txt = (l.text || "");
+      t += "💬 " + (txt.length > 20 ? txt.substring(0, 20) + "..." : txt) + "\n\n";
+    });
+  }
+  return await editMsg(chatId, msgId, t, [
+    [{ text: "🗑 清空日志", callback_data: "adm:guest_logs_clear" }],
+    [{ text: "🔙 返回主菜单", callback_data: "adm:main" }]
+  ]);
+}
+
+// ==================== 9. 管理面板：回调分发 ====================
+async function handleAdminCallback(cb) {
+  const chatId = cb.message.chat.id;
+  const cardId = cb.message.message_id;
+  const parts = cb.data.split(":");
+  const a = parts[1];
+
+  if (a === "main") return await renderMain(chatId, cardId);
+  if (a === "cancel") {
+    const ai = await getAdminInput(chatId);
+    await clearAdminInput(chatId);
+    const back = ai ? ai.back : { view: "main" };
+    return await renderView(chatId, cardId, back.view, back.params || {});
+  }
+  if (a === "welcome_set") {
+    await deleteAdminCard(chatId);
+    await KV.put("WAIT_WELCOME", "1", { expirationTtl: 600 });
+    await send(OWNER_ID, "📥 请发送一条消息作为欢迎语基础内容（图片、视频、文本均可）。");
+    return;
+  }
+
+  // ---------- Guest ----------
+  if (a === "guest") return await renderGuest(chatId, cardId);
+  if (a === "guest_logs") return await renderGuestLogs(chatId, cardId);
+  if (a === "guest_logs_clear") {
+    await setProp("GUEST_LOGS", []);
+    await send(chatId, "✅ Guest 日志已清空。");
+    return await pushMenu(chatId, "guest_logs");
+  }
+if (a === "guest_edit_text") {
+  await setAdminInput(chatId, "guest_reply_set", {}, { view: "guest" });
+  const tip =
+    "📝 <b>请输入新的 Guest 回复文本</b>\n\n" +
+    "<b>💡 格式说明（点击标签代码整段复制，粘贴后在中括号处填入你的字）：</b>\n" +
+    "• 加粗：<code>&lt;b&gt; &lt;/b&gt;</code>\n" +
+    "• 等宽：<code>&lt;code&gt; &lt;/code&gt;</code>\n" +
+    "• 斜体：<code>&lt;i&gt; &lt;/i&gt;</code>\n" +
+    "• 删除线：<code>&lt;s&gt; &lt;/s&gt;</code>\n" +
+    "• 下划线：<code>&lt;u&gt; &lt;/u&gt;</code>\n" +
+    "• 剧透：<code>&lt;tg-spoiler&gt; &lt;/tg-spoiler&gt;</code>\n" +
+    "• 引用块：<code>&lt;blockquote&gt; &lt;/blockquote&gt;</code>\n" +
+    "• <b>链接</b>：<code>&lt;a href=\"https://example.com\"&gt;点我&lt;/a&gt;</code>\n\n" +
+    "<b>可用占位符</b>（点击可整段复制）：\n" +
+    "• <code>&lt;code&gt;{name}&lt;/code&gt;</code> — 触发者姓名\n" +
+    "• <code>&lt;code&gt;{username}&lt;/code&gt;</code> — 触发者用户名\n" +
+    "• <code>&lt;code&gt;{id}&lt;/code&gt;</code> — 触发者用户 ID\n" +
+    "• <code>&lt;code&gt;{chatname}&lt;/code&gt;</code> — 群名\n" +
+    "• <code>&lt;code&gt;{chatid}&lt;/code&gt;</code> — 群 ID\n\n" +
+    "<b>完整示例（点一下整段复制）：</b>\n" +
+    "<code>&lt;b&gt;你好 {name}！&lt;/b&gt;\n" +
+    "你在「{chatname}」群\n" +
+    "群ID：&lt;code&gt;{chatid}&lt;/code&gt;\n" +
+    "你的ID：&lt;code&gt;{id}&lt;/code&gt;\n" +
+    "用户名：{username}</code>\n\n" +
+    "发「-」可清空文本。";
+  return await editMsg(chatId, cardId, tip, [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+}
+  if (a === "guest_layout_edit") {
+    await setAdminInput(chatId, "guest_layout_set", {}, { view: "guest" });
+    return await editMsg(chatId, cardId,
+      "📐 <b>请输入按钮布局</b>\n当前：" + (await KV.get("GUEST_LAYOUT") || "1") + "\n\n例：2 或 1,2,1",
+      [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "guest_add_btn") {
+    await setAdminInput(chatId, "guest_btn_text", {}, { view: "guest" });
+    return await editMsg(chatId, cardId, "📝 <b>请输入按钮文字</b>", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "guest_del_btn") {
+    const gbs = await getProp("GUEST_BUTTONS", []);
+    gbs.splice(parseInt(parts[2]), 1);
+    await setProp("GUEST_BUTTONS", gbs);
+    return await pushMenu(chatId, "guest");
+  }
+  if (a === "guest_media_set") {
+    await setAdminInput(chatId, "guest_media_wait", {}, { view: "guest" });
+    return await editMsg(chatId, cardId,
+      "🖼 <b>请发送图片或视频来设置 Guest 多媒体</b>\n\n（发送后自动捕获，发送「-」清空媒体）",
+      [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "guest_style_set") {
+    const gai = await getAdminInput(chatId);
+    if (!gai || !gai.params || !gai.params.text || !gai.params.url) return await renderGuest(chatId, cardId);
+    const gbs2 = await getProp("GUEST_BUTTONS", []);
+    const newBtn = { text: gai.params.text, url: gai.params.url };
+    if (parts[2] !== "default") newBtn.style = parts[2];
+    gbs2.push(newBtn);
+    await setProp("GUEST_BUTTONS", gbs2);
+    await clearAdminInput(chatId);
+    await send(chatId, "✅ 按钮已添加。");
+    return await pushMenu(chatId, "guest");
+  }
+
+  // ---------- 节点 ----------
+  if (a === "nodes") return await renderNodes(chatId, cardId);
+  if (a === "node") return await renderNode(chatId, cardId, parts[2]);
+  if (a === "node_new") {
+    await setAdminInput(chatId, "node_name", {}, { view: "nodes" });
+    return await editMsg(chatId, cardId, "📝 <b>请输入新节点名称</b>\n\n例如：价格咨询", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "node_rename") {
+    await setAdminInput(chatId, "node_rename", { nodeId: parts[2] }, { view: "node", params: { nodeId: parts[2] } });
+    return await editMsg(chatId, cardId, "📝 <b>请输入新的节点名称</b>", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "node_style") {
+    await setAdminInput(chatId, "node_style_set", { nodeId: parts[2] }, { view: "node", params: { nodeId: parts[2] } });
+    return await editMsg(chatId, cardId,
+      "🎨 <b>请选择节点颜色</b>\n（影响该节点作为键盘按钮时的颜色）",
+      buildColorKeyboard("adm:node_style_save:" + parts[2] + ":"));
+  }
+  if (a === "node_style_save") {
+    const nid = parts[2];
+    const styleVal = parts[3];
+    const allN = await getNodes();
+    const nodeN = await getNode(nid, allN);
+    if (nodeN) {
+      if (styleVal === "default") delete nodeN.style;
+      else nodeN.style = styleVal;
+      await saveNodes(allN);
+    }
+    await clearAdminInput(chatId);
+    return await pushMenu(chatId, "node", { nodeId: nid });
+  }
+  if (a === "node_del") return await renderNodeDel(chatId, cardId, parts[2]);
+  if (a === "node_del_yes") {
+    const nodes = (await getNodes()).filter(n => n.id !== parts[2]);
+    await saveNodes(nodes);
+    const menu = await getMenu();
+    menu.welcomeNodeIds = (menu.welcomeNodeIds || []).filter(id => id !== parts[2]);
+    menu.replyKeyboardIds = (menu.replyKeyboardIds || []).filter(id => id !== parts[2]);
+    menu.autoReplies = (menu.autoReplies || []).filter(r => r.nodeId !== parts[2]);
+    await saveMenu(menu);
+    const cfgV = await getVerifyConfig();
+    if (cfgV) {
+      if (cfgV.pass_node === parts[2]) cfgV.pass_node = null;
+      if (cfgV.pass_node_ids) cfgV.pass_node_ids = cfgV.pass_node_ids.filter(id => id !== parts[2]);
+      await saveVerifyConfig(cfgV);
+    }
+    return await pushMenu(chatId, "nodes");
+  }
+  if (a === "node_reply_add") {
+    await setAdminInput(chatId, "node_reply", { nodeId: parts[2] }, { view: "node", params: { nodeId: parts[2] } });
+    return await editMsg(chatId, cardId,
+      "📝 <b>请发送一条消息作为该节点的回复内容</b>\n\n（文字、图片、视频、贴纸等均可）",
+      [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "node_reply_del") {
+    const all = await getNodes();
+    const n = await getNode(parts[2], all);
+    if (n && n.replies) { n.replies.splice(parseInt(parts[3]), 1); await saveNodes(all); }
+    return await pushMenu(chatId, "node", { nodeId: parts[2] });
+  }
+  if (a === "entry") {
+    await setAdminInput(chatId, "entry_kw", { nodeId: parts[2] }, { view: "node", params: { nodeId: parts[2] } });
+    const cn = await getNode(parts[2]);
+    const cur = cn && cn.entryKeywords && cn.entryKeywords.length ? cn.entryKeywords.join("、") : "（无）";
+    return await editMsg(chatId, cardId,
+      "📝 <b>请输入入口关键词</b>\n\n当前：" + cur + "\n\n多个用逗号分隔（例：价格,多少钱），清空发「-」",
+      [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "btn_add") return await renderBtnAdd(chatId, cardId, parts[2]);
+  if (a === "btn_add_node") {
+    await setAdminInput(chatId, "btn_text", { nodeId: parts[2], type: "node" }, { view: "node", params: { nodeId: parts[2] } });
+    return await editMsg(chatId, cardId, "📝 <b>请输入按钮文字</b>", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "btn_add_url") {
+    await setAdminInput(chatId, "btn_text", { nodeId: parts[2], type: "url" }, { view: "node", params: { nodeId: parts[2] } });
+    return await editMsg(chatId, cardId, "📝 <b>请输入按钮文字</b>", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "btn_del") {
+    const all2 = await getNodes();
+    const n2 = await getNode(parts[2], all2);
+    if (n2 && n2.buttons) { n2.buttons.splice(parseInt(parts[3]), 1); await saveNodes(all2); }
+    return await pushMenu(chatId, "node", { nodeId: parts[2] });
+  }
+  if (a === "btn_style_set") {
+    const ai3 = await getAdminInput(chatId);
+    if (!ai3 || !ai3.params) return await renderNodes(chatId, cardId);
+    const all3 = await getNodes();
+    const n3 = await getNode(ai3.params.nodeId, all3);
+    if (n3) {
+      n3.buttons = n3.buttons || [];
+      const nb = { type: ai3.params.type, text: ai3.params.text };
+      if (ai3.params.type === "url") {
+        nb.url = ai3.params.url;
+      } else {
+        nb.targetNodeId = ai3.params.targetNodeId;
+        nb.keywords = ai3.params.keywords;
+        nb.matchType = "contains";
+      }
+      if (parts[2] !== "default") nb.style = parts[2];
+      n3.buttons.push(nb);
+      await saveNodes(all3);
+    }
+    await clearAdminInput(chatId);
+    return await pushMenu(chatId, "node", { nodeId: ai3.params.nodeId });
+  }
+
+  // ---------- 菜单 ----------
+  if (a === "menu") return await renderMenu(chatId, cardId);
+  if (a === "menu_welcome") return await renderMenuWelcome(chatId, cardId);
+  if (a === "menu_kb") return await renderMenuKb(chatId, cardId);
+  if (a === "menu_layout") return await renderMenuLayout(chatId, cardId);
+  if (a === "menu_layout_edit") {
+    await setAdminInput(chatId, "menu_layout", {}, { view: "menu_layout" });
+    return await editMsg(chatId, cardId, "📝 <b>请输入欢迎语按钮布局</b>\n\n单个数字（如 2）或逗号分隔（如 1,2,1）", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "menu_node_layout") return await renderMenuNodeLayout(chatId, cardId);
+  if (a === "menu_node_layout_edit") {
+    await setAdminInput(chatId, "menu_node_layout", {}, { view: "menu_node_layout" });
+    return await editMsg(chatId, cardId, "📝 <b>请输入节点按钮布局</b>\n\n单个数字（如 2）或逗号分隔（如 1,2,2）", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "menu_kb_layout") return await renderMenuKbLayout(chatId, cardId);
+  if (a === "menu_kb_layout_edit") {
+    await setAdminInput(chatId, "menu_kb_layout", {}, { view: "menu_kb_layout" });
+    return await editMsg(chatId, cardId, "📝 <b>请输入键盘按钮布局</b>\n\n单个数字（如 3）或逗号分隔（如 2,3）", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "menu_kb_hint") {
+    await setAdminInput(chatId, "menu_kb_hint", {}, { view: "menu_kb" });
+    const curHint = ((await getMenu()).replyKeyboardHint || "请选择您需要的服务：");
+    return await editMsg(chatId, cardId, "📝 <b>请输入新的菜单提示语</b>\n\n当前：" + curHint, [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "menu_welcome_toggle") {
+    const m = await getMenu();
+    m.welcomeNodeIds = m.welcomeNodeIds || [];
+    const ix = m.welcomeNodeIds.indexOf(parts[2]);
+    if (ix >= 0) m.welcomeNodeIds.splice(ix, 1); else m.welcomeNodeIds.push(parts[2]);
+    await saveMenu(m);
+    return await pushMenu(chatId, "menu_welcome");
+  }
+  if (a === "menu_kb_toggle") {
+    const m2 = await getMenu();
+    m2.replyKeyboardIds = m2.replyKeyboardIds || [];
+    const ix2 = m2.replyKeyboardIds.indexOf(parts[2]);
+    if (ix2 >= 0) m2.replyKeyboardIds.splice(ix2, 1); else m2.replyKeyboardIds.push(parts[2]);
+    await saveMenu(m2);
+    return await pushMenu(chatId, "menu_kb");
+  }
+
+  // ---------- 自动回复 ----------
+  if (a === "auto") return await renderAuto(chatId, cardId);
+  if (a === "auto_add") {
+    await setAdminInput(chatId, "auto_kw", {}, { view: "auto" });
+    return await editMsg(chatId, cardId, "📝 <b>请输入触发关键词</b>\n\n例如：价格", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "auto_del") {
+    const m3 = await getMenu();
+    if (m3.autoReplies) { m3.autoReplies.splice(parseInt(parts[2]), 1); await saveMenu(m3); }
+    return await pushMenu(chatId, "auto");
+  }
+
+  // ---------- 黑名单 ----------
+  if (a === "bl") return await renderBl(chatId, cardId);
+  if (a === "bl_add") {
+    await setAdminInput(chatId, "bl_add_id", {}, { view: "bl" });
+    return await editMsg(chatId, cardId, "📝 <b>请输入要拉黑的用户 ID</b>", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "bl_del") {
+    const bl = (await getBlacklist()).filter(x => String(x.userId) !== String(parts[2]));
+    await saveBlacklist(bl);
+    return await pushMenu(chatId, "bl");
+  }
+
+  // ---------- 超级黑名单 ----------
+  if (a === "bbl") return await renderBbl(chatId, cardId);
+  if (a === "bbl_add") {
+    await setAdminInput(chatId, "bbl_add_id", {}, { view: "bbl" });
+    return await editMsg(chatId, cardId, "📝 <b>请输入要加入超级黑名单的用户 ID</b>", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "bbl_del") {
+    const b = (await getBBL()).filter(x => String(x.userId) !== String(parts[2]));
+    await saveBBL(b);
+    return await pushMenu(chatId, "bbl");
+  }
+  if (a === "bbl_upgrade") {
+    const old = await getBlacklist();
+    const bbl = await getBBL();
+    const exist = {};
+    bbl.forEach(x => { exist[x.userId] = true; });
+    let add = 0;
+    old.forEach(x => {
+      if (!exist[x.userId]) {
+        bbl.push({ userId: x.userId, name: x.name || "未知", username: x.username || "", addedAt: new Date().toISOString() });
+        add++;
+      }
+    });
+    await saveBBL(bbl);
+    await send(chatId, "✅ 已升级 " + add + " 人");
+    return await pushMenu(chatId, "bbl");
+  }
+
+  // ---------- 验证 ----------
+  if (a === "verify") return await renderVerify(chatId, cardId);
+  if (a === "verify_on") {
+    const cfg = await getVerifyConfig() || {};
+    cfg.enabled = true; await saveVerifyConfig(cfg);
+    return await pushMenu(chatId, "verify");
+  }
+  if (a === "verify_off") {
+    const cfg2 = await getVerifyConfig() || {};
+    cfg2.enabled = false; await saveVerifyConfig(cfg2);
+    return await pushMenu(chatId, "verify");
+  }
+  if (a === "verify_set") {
+    await setAdminInput(chatId, "verify_answer", {}, { view: "verify" });
+    return await editMsg(chatId, cardId, "📝 <b>请输入验证答案</b>\n\n例如：123", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "verify_pick_node") return await renderVerifyPickNode(chatId, cardId);
+  if (a === "verify_node_set") {
+    const cfgN = await getVerifyConfig() || {};
+    if (!cfgN.pass_node_ids) cfgN.pass_node_ids = cfgN.pass_node ? [cfgN.pass_node] : [];
+    cfgN.pass_node = null;
+    const ixN = cfgN.pass_node_ids.indexOf(parts[2]);
+    if (ixN >= 0) cfgN.pass_node_ids.splice(ixN, 1);
+    else cfgN.pass_node_ids.push(parts[2]);
+    await saveVerifyConfig(cfgN);
+    return await pushMenu(chatId, "verify_pick_node");
+  }
+  if (a === "verify_node_clear") {
+    const cfgC = await getVerifyConfig() || {};
+    cfgC.pass_node_ids = [];
+    cfgC.pass_node = null;
+    await saveVerifyConfig(cfgC);
+    return await pushMenu(chatId, "verify_pick_node");
+  }
+
+  // ---------- 错误序列 ----------
+  if (a === "failseq") return await renderFailseq(chatId, cardId);
+  if (a === "failseq_add") {
+    await setAdminInput(chatId, "failseq_add", {}, { view: "failseq" });
+    return await editMsg(chatId, cardId,
+      "📝 <b>请发送错误提示内容</b>\n\n（文字、表情、图片、贴纸、GIF、视频、语音等均可）",
+      [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "failseq_clear") {
+    const cfg3 = await getVerifyConfig() || {};
+    cfg3.fail_msgs = [];
+    await saveVerifyConfig(cfg3);
+    return await pushMenu(chatId, "failseq");
+  }
+
+  // ---------- 主动发消息 ----------
+  if (a === "send") return await renderSend(chatId, cardId);
+  if (a === "send_start") {
+    await setAdminInput(chatId, "send_target", {}, { view: "send" });
+    return await editMsg(chatId, cardId,
+      "📝 <b>请输入目标聊天 ID</b>\n\n（用户 ID 或群组 ID）\n\n输入后会进入<b>持续转发模式</b>，您发的任意消息都会转发给它，直到手动结束。",
+      [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  // ---------- 全员广播 ----------
+  if (a === "bc_start") {
+    await setAdminInput(chatId, "bc_content", {}, { view: "send" });
+    return await editMsg(chatId, cardId, 
+      "📢 <b>开始发起全员广播</b>\n\n请发送你要广播的内容（支持文本、图片、视频、贴纸等）。\n\n发送后我会询问你是否添加按钮。", 
+      [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (a === "bc_button_ask") {
+    if (parts[2] === "yes") {
+      await setAdminInput(chatId, "bc_button_text", {}, { view: "send" });
+      return await editMsg(chatId, cardId, 
+        "📝 <b>请输入按钮格式</b>\n\n格式：按钮文字-链接，多个用 && 分隔，换行代表新一行\n例如：\n官网-https://a.com && 客服-https://t.me/b", 
+        [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+    } else {
+      await clearAdminInput(chatId);
+      await send(chatId, "✅ 已跳过按钮，开始广播...");
+      await executeBroadcast(chatId, CURRENT_ORIGIN);
+      return await pushMenu(chatId, "send");
+    }
+  }
+  if (a === "send_end") {
+    await KV.delete("MANUAL_TARGET");
+    await KV.delete("MANUAL_TARGET_USER");
+    await send(chatId, "✅ 已结束主动转发。");
+    return await pushMenu(chatId, "send");
+  }
+
+  return await renderMain(chatId, cardId);
+}
+
+// ==================== 10. 管理面板：输入处理 ====================
+async function processAdminInput(chatId, msg, ai) {
+  const text = (msg.text || "").trim();
+  const cardStr = await KV.get("ADMIN_CARD_" + chatId);
+  const cardId = cardStr ? parseInt(cardStr) : 0;
+  const action = ai.action;
+  const p = ai.params;
+
+  async function back() {
+    await clearAdminInput(chatId);
+    await pushMenu(chatId, ai.back.view || "main", ai.back.params || {});
+  }
+  async function tip(t) { await send(chatId, t); }
+
+  // ---------- Guest ----------
+if (action === "guest_reply_set") {
+    if (!text) return await tip("❌ 内容不能为空");
+    if (text === "-") {
+        await KV.delete("GUEST_REPLY");         
+        await send(chatId, "✅ Guest 回复文本已清空（已关闭自动回复，用户 @bot 无文本时将推送给您处理）。");
+        return await back();
+    }
+    await KV.put("GUEST_REPLY", text);
+    await send(chatId, "✅ Guest 回复文本已更新。");
+    return await back();
+}
+  if (action === "guest_layout_set") {
+    const lay = (text || "1").trim();
+    if (!/^\d+(\s*,\s*\d+)*$/.test(lay)) return await tip("❌ 格式不对，例：2 或 1,2,1");
+    await KV.put("GUEST_LAYOUT", lay);
+    await send(chatId, "✅ 布局已更新。");
+    return await back();
+  }
+  if (action === "guest_btn_text") {
+    if (!text) return await tip("❌ 文字不能为空");
+    p.text = text;
+    await setAdminInput(chatId, "guest_btn_url", p, ai.back);
+    return await editMsg(chatId, cardId, "📝 <b>请输入该按钮的 URL 链接</b>", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (action === "guest_btn_url") {
+    if (!/^https?:\/\//.test(text)) return await tip("❌ URL 必须以 http(s):// 开头");
+    p.url = text;
+    await setAdminInput(chatId, "guest_btn_style", p, ai.back);
+    return await editMsg(chatId, cardId,
+      "🎨 <b>请选择按钮颜色</b>\n\n按钮文字：" + p.text + "\n链接：" + p.url,
+      buildColorKeyboard("adm:guest_style_set:"));
+  }
+  if (action === "guest_media_wait") {
+    let media = null;
+    if (msg.photo && msg.photo.length) media = { type: "photo", file_id: msg.photo[msg.photo.length - 1].file_id };
+    else if (msg.video) media = { type: "video", file_id: msg.video.file_id };
+    else if (text === "-") media = null;
+    else return await tip("❌ 请发送图片或视频，或发送「-」清空。");
+    await setProp("GUEST_MEDIA", media);
+    await send(chatId, media ? "✅ 多媒体已保存。" : "✅ 多媒体已清空。");
+    return await back();
+  }
+
+  // ---------- 节点 ----------
+  if (action === "node_name") {
+    if (!text) return await tip("❌ 名称不能为空");
+    const nodes = await getNodes();
+    const node = {
+      id: "n" + Date.now(), name: text, replies: [], buttons: [],
+      entryKeywords: [], entryMatchType: "contains"
+    };
+    nodes.push(node);
+    await saveNodes(nodes);
+    await clearAdminInput(chatId);
+    return await renderView(chatId, cardId, "node", { nodeId: node.id });
+  }
+  if (action === "node_rename") {
+    if (!text) return await tip("❌ 名称不能为空");
+    const all = await getNodes();
+    const n = await getNode(p.nodeId, all);
+    if (n) { n.name = text; await saveNodes(all); }
+    return await back();
+  }
+  if (action === "node_reply") {
+    const has = msg.text || msg.photo || msg.video || msg.sticker || msg.animation || msg.document || msg.voice || msg.audio;
+    if (!has) return await tip("❌ 不支持的消息类型");
+    const all2 = await getNodes();
+    const n2 = await getNode(p.nodeId, all2);
+    if (n2) {
+      n2.replies = n2.replies || [];
+      n2.replies.push({ chat_id: msg.chat.id, message_id: msg.message_id });
+      await saveNodes(all2);
+    }
+    return await back();
+  }
+  if (action === "btn_text") {
+    if (!text) return await tip("❌ 按钮文字不能为空");
+    p.text = text;
+    if (p.type === "url") {
+      await setAdminInput(chatId, "btn_url", p, ai.back);
+      return await editMsg(chatId, cardId, "📝 <b>请输入链接 URL</b>\n\n（https:// 开头）", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+    } else {
+      await setAdminInput(chatId, "btn_target", p, ai.back);
+      return await editMsg(chatId, cardId, "📝 <b>请输入目标节点 ID</b>\n\n可用节点：\n" + nodesListText(await getNodes()), [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+    }
+  }
+  if (action === "btn_url") {
+    if (!/^https?:\/\//.test(text)) return await tip("❌ URL 必须以 http(s):// 开头");
+    p.url = text;
+    await setAdminInput(chatId, "btn_style", p, ai.back);
+    return await editMsg(chatId, cardId,
+      "🎨 <b>请选择按钮颜色</b>\n\n按钮文字：" + p.text + "\n链接：" + p.url,
+      buildColorKeyboard("adm:btn_style_set:"));
+  }
+  if (action === "btn_target") {
+    const tgt = await getNode(text);
+    if (!tgt) return await tip("❌ 找不到节点 ID：" + text);
+    p.targetNodeId = text;
+    await setAdminInput(chatId, "btn_kw", p, ai.back);
+    return await editMsg(chatId, cardId, "📝 <b>请输入触发关键词</b>\n\n（不点按钮打字也能触发）\n多个用逗号分隔，不需要发「-」", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (action === "btn_kw") {
+    const kws = [];
+    if (text !== "-") kws.push(...text.split(/[,，\n]/).map(s => s.trim()).filter(Boolean));
+    p.keywords = kws;
+    await setAdminInput(chatId, "btn_style", p, ai.back);
+    return await editMsg(chatId, cardId,
+      "🎨 <b>请选择按钮颜色</b>\n\n按钮文字：" + p.text + "\n目标节点：" + p.targetNodeId,
+      buildColorKeyboard("adm:btn_style_set:"));
+  }
+  if (action === "entry_kw") {
+    const all5 = await getNodes();
+    const n5 = await getNode(p.nodeId, all5);
+    if (n5) {
+      if (text === "-") n5.entryKeywords = [];
+      else n5.entryKeywords = text.split(/[,，\n]/).map(s => s.trim()).filter(Boolean);
+      await saveNodes(all5);
+    }
+    return await back();
+  }
+
+  // ---------- 菜单布局 ----------
+  if (action === "menu_layout") {
+    const layM = (text || "1").trim();
+    if (!/^\d+(\s*,\s*\d+)*$/.test(layM)) return await tip("❌ 格式不对，只能输数字和逗号，例：2 或 1,2,1");
+    const m = await getMenu();
+    m.welcomeLayout = layM;
+    await saveMenu(m);
+    return await back();
+  }
+  if (action === "menu_node_layout") {
+    const layN = (text || "2").trim();
+    if (!/^\d+(\s*,\s*\d+)*$/.test(layN)) return await tip("❌ 格式不对，只能输数字和逗号，例：2 或 1,2,2");
+    const mN = await getMenu();
+    mN.nodeLayout = layN;
+    await saveMenu(mN);
+    return await back();
+  }
+  if (action === "menu_kb_layout") {
+    const layK = (text || "3").trim();
+    if (!/^\d+(\s*,\s*\d+)*$/.test(layK)) return await tip("❌ 格式不对，只能输数字和逗号，例：3 或 2,3");
+    const mK = await getMenu();
+    mK.replyKeyboardLayout = layK;
+    await saveMenu(mK);
+    return await back();
+  }
+  if (action === "menu_kb_hint") {
+    if (!text) return await tip("❌ 提示语不能为空");
+    const mh = await getMenu();
+    mh.replyKeyboardHint = text;
+    await saveMenu(mh);
+    return await back();
+  }
+
+  // ---------- 黑名单 ----------
+  if (action === "bl_add_id") {
+    const uid = parseInt(text);
+    if (isNaN(uid)) return await tip("❌ 用户 ID 必须是数字");
+    const bl = await getBlacklist();
+    if (bl.some(x => x.userId == uid)) await tip("⚠️ 该用户已在黑名单");
+    else {
+      const pr = await getClientProfile(uid);
+      const nm = pr ? ((pr.firstName || "") + (pr.lastName ? " " + pr.lastName : "")).trim() : "";
+      bl.push({
+        userId: uid, name: nm || "未知",
+        username: pr ? (pr.username || "") : "",
+        addedAt: new Date().toISOString()
+      });
+      await saveBlacklist(bl);
+    }
+    return await back();
+  }
+  if (action === "bbl_add_id") {
+    const uid2 = parseInt(text);
+    if (isNaN(uid2)) return await tip("❌ 用户 ID 必须是数字");
+    if (String(uid2) === String(OWNER_ID)) return await tip("⚠️ 不能拉黑老板");
+    const bl2 = await getBBL();
+    if (bl2.some(x => x.userId == uid2)) await tip("⚠️ 已在超级黑名单");
+    else {
+      const pr2 = await getClientProfile(uid2);
+      const nm2 = pr2 ? ((pr2.firstName || "") + (pr2.lastName ? " " + pr2.lastName : "")).trim() : "";
+      bl2.push({
+        userId: uid2, name: nm2 || "未知",
+        username: pr2 ? (pr2.username || "") : "",
+        addedAt: new Date().toISOString()
+      });
+      await saveBBL(bl2);
+    }
+    return await back();
+  }
+
+  // ---------- 验证 ----------
+  if (action === "verify_answer") {
+    if (!text) return await tip("❌ 不能为空");
+    p.answer = text;
+    await setAdminInput(chatId, "verify_pass", p, ai.back);
+    return await editMsg(chatId, cardId, "📝 <b>请输入验证通过后的回复消息</b>\n\n（可留空，直接发「-」表示不发这条文字，只显示按钮）", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (action === "verify_pass") {
+    p.passMsg = (text === "-") ? "" : text;
+    await setAdminInput(chatId, "verify_fail", p, ai.back);
+    return await editMsg(chatId, cardId, "📝 <b>请输入兜底错误提示</b>\n\n（答错次数超过预设序列后一直发这条）", [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (action === "verify_fail") {
+    if (!text) return await tip("❌ 不能为空");
+    const cfg = await getVerifyConfig() || {};
+    cfg.answer = p.answer;
+    cfg.pass_msg = p.passMsg;
+    cfg.fail_msg = text;
+    cfg.enabled = true;
+    if (!cfg.fail_msgs) cfg.fail_msgs = [];
+    if (!cfg.pass_node_ids) cfg.pass_node_ids = cfg.pass_node ? [cfg.pass_node] : [];
+    await saveVerifyConfig(cfg);
+    return await back();
+  }
+  if (action === "failseq_add") {
+    const has2 = msg.text || msg.photo || msg.video || msg.sticker || msg.animation || msg.document || msg.voice || msg.audio;
+    if (!has2) return await tip("❌ 不支持的消息类型");
+    const cfg2 = await getVerifyConfig() || {};
+    if (!cfg2.fail_msgs) cfg2.fail_msgs = [];
+    let preview = "";
+    if (msg.text) preview = msg.text.length > 30 ? msg.text.substring(0, 30) + "..." : msg.text;
+    else if (msg.photo) preview = "[图片]";
+    else if (msg.video) preview = "[视频]";
+    else if (msg.sticker) preview = "[贴纸]";
+    else if (msg.animation) preview = "[GIF]";
+    else if (msg.document) preview = "[文件]";
+    else if (msg.voice) preview = "[语音]";
+    else if (msg.audio) preview = "[音频]";
+    else preview = "[消息]";
+    cfg2.fail_msgs.push({ type: "copy", chat_id: msg.chat.id, message_id: msg.message_id, preview: preview });
+    await saveVerifyConfig(cfg2);
+    return await back();
+  }
+
+  // ---------- 自动回复 ----------
+  if (action === "auto_kw") {
+    if (!text) return await tip("❌ 关键词不能为空");
+    p.keyword = text;
+    await setAdminInput(chatId, "auto_target", p, ai.back);
+    return await editMsg(chatId, cardId, "📝 <b>请输入要跳转的节点 ID</b>\n\n可用节点：\n" + nodesListText(await getNodes()), [[{ text: "❌ 取消", callback_data: "adm:cancel" }]]);
+  }
+  if (action === "auto_target") {
+    const tn = await getNode(text);
+    if (!tn) return await tip("❌ 找不到节点 ID：" + text);
+    const m2 = await getMenu();
+    m2.autoReplies = m2.autoReplies || [];
+    m2.autoReplies.push({ keyword: p.keyword, matchType: "contains", nodeId: text });
+    await saveMenu(m2);
+    return await back();
+  }
+
+  // ---------- 主动发消息 ----------
+  if (action === "send_target") {
+    if (!text) return await tip("❌ 不能为空");
+    const tid = text.trim();
+    await KV.put("MANUAL_TARGET", tid);
+    if (parseInt(tid) > 0) await KV.put("MANUAL_TARGET_USER", tid);
+    else await KV.delete("MANUAL_TARGET_USER");
+    return await back();
+  }
+  // ---------- 全员广播输入 ----------
+  if (action === "bc_content") {
+    const temp = { chat_id: msg.chat.id, message_id: msg.message_id };
+    await KV.put("BROADCAST_TEMP", JSON.stringify(temp), { expirationTtl: 3600 });
+    await clearAdminInput(chatId); 
+    return await editMsg(chatId, cardId, 
+      "✅ 广播内容已保存。\n\n是否要附带链接按钮？", 
+      [
+        [{ text: "🔘 添加按钮", callback_data: "adm:bc_button_ask:yes" }, { text: "❌ 跳过按钮", callback_data: "adm:bc_button_ask:no" }],
+        [{ text: "❌ 取消广播", callback_data: "adm:cancel" }]
+      ]);
+  }
+  if (action === "bc_button_text") {
+    if (text === "-") {
+      await clearAdminInput(chatId);
+      await send(chatId, "✅ 已跳过按钮，开始广播...");
+      await executeBroadcast(chatId, CURRENT_ORIGIN);
+      return await back();
+    }
+    const kb = parseButtonText(text);
+    if (kb.length === 0) return await tip("❌ 未识别到有效按钮，请重新输入或发送「-」跳过：");
+    
+    const bcTemp = JSON.parse(await KV.get("BROADCAST_TEMP"));
+    bcTemp.buttons = kb;
+    await KV.put("BROADCAST_TEMP", JSON.stringify(bcTemp), { expirationTtl: 3600 });
+    
+    await clearAdminInput(chatId);
+    await send(chatId, "✅ 按钮已添加，开始广播...");
+    await executeBroadcast(chatId, CURRENT_ORIGIN);
+    return await back();
+  }
+  return await back();
+}
+
+// ==================== 11. 老板消息入口 ====================
+async function showBossMainMenu(chatId) {
+  await tg("sendMessage", {
+    chat_id: chatId,
+    text: "请选择功能（点击后出现操作面板）",
+    reply_markup: {
+      keyboard: [
+        ["⚙️ 设置欢迎语", "📦 节点管理"],
+        ["🔗 菜单配置", "🤖 自动回复"],
+        ["✅ 验证设置", "💬 Guest 设置"],
+        ["📜 Guest 日志", "🚫 黑名单"],
+        ["☠️ 超级黑名单", "📤 主动发消息"]
+      ],
+      resize_keyboard: true
+    }
+  });
+}
+
+async function handleOwnerMessage(chatId, userId, msg, text, messageId) {
+  const ai = await getAdminInput(chatId);
+  if (ai && !msg.reply_to_message) {
+    await processAdminInput(chatId, msg, ai);
+    return;
+  }
+
+  if (await KV.get("WAIT_WELCOME") == "1" && !msg.reply_to_message) {
+    await KV.put("WELCOME_CHAT_ID", chatId.toString());
+    await KV.put("WELCOME_MESSAGE_ID", messageId.toString());
+    await KV.delete("WAIT_WELCOME");
+    await send(OWNER_ID, "✅ 欢迎语基础内容已设置。");
+    await openCard(chatId, "verify");
+    return;
+  }
+
+if (text === "/start" || text === "/menu") {
+  await clearAdminInput(chatId);
+  const oldCardId = await KV.get("ADMIN_CARD_" + chatId);
+  if (oldCardId) {
+    try { await tg("deleteMessage", { chat_id: chatId, message_id: parseInt(oldCardId) }); } catch (e) {}
+    await KV.delete("ADMIN_CARD_" + chatId);
+  }
+  await KV.delete("WAIT_WELCOME");
+  await showBossMainMenu(chatId);
+  await openCard(chatId, "main");
+  return;
+}
+
+  if (msg.reply_to_message) {
+    const rid = msg.reply_to_message.message_id;
+    const guestRaw = await KV.get("GUESTQ_" + rid);
+    if (guestRaw) {
+      let gd;
+      try { gd = JSON.parse(guestRaw); } catch (e) { gd = null; }
+      if (gd) {
+        await handleOwnerGuestReply(chatId, msg, gd, rid);
+        return;
+      }
+    }
+    const gcid = await KV.get("GROUPCHAT_" + rid);
+    if (gcid) {
+      await copyMsg(gcid, chatId, messageId);
+      return;
+    }
+
+    let tChat = await KV.get(rid.toString());
+    const tUser = await KV.get("USER_" + rid);
+    if (!tChat && tUser) tChat = tUser;
+    if (tUser) await KV.delete("VERIFY_" + tUser);
+    if (tChat) {
+      await copyMsg(tChat, chatId, messageId);
+      if (tUser && await isBlacklisted(tUser)) await send(OWNER_ID, "⚠️ 该用户已在黑名单，消息已发出。");
+    } 
+    else {
+    await send(OWNER_ID, "⚠️ 找不到该消息对应的客户（可能映射已过期）。\n\n👉 请从资料卡上抄下客户ID，用「📤 主动发消息」发给客户。");
+  }
+    return;
+  }
+
+  if (text === "⚙️ 设置欢迎语") {
+    await KV.put("WAIT_WELCOME", "1", { expirationTtl: 600 });
+    await send(OWNER_ID, "📥 请发送一条消息作为欢迎语基础内容（图片、视频、文本均可）。");
+    return;
+  }
+  if (text === "📦 节点管理") { await openCard(chatId, "nodes"); return; }
+  if (text === "🔗 菜单配置") { await openCard(chatId, "menu"); return; }
+  if (text === "🤖 自动回复") { await openCard(chatId, "auto"); return; }
+  if (text === "✅ 验证设置") { await openCard(chatId, "verify"); return; }
+  if (text === "💬 Guest 设置") { await openCard(chatId, "guest"); return; }
+  if (text === "📜 Guest 日志") { await openCard(chatId, "guest_logs"); return; }
+  if (text === "🚫 黑名单") { await openCard(chatId, "bl"); return; }
+  if (text === "☠️ 超级黑名单") { await openCard(chatId, "bbl"); return; }
+  if (text === "📝 错误序列") { await openCard(chatId, "failseq"); return; }
+  if (text === "📤 主动发消息") { await openCard(chatId, "send"); return; }
+
+  const manual = await KV.get("MANUAL_TARGET");
+  const target = manual || await KV.get("LAST_CHAT_ID");
+  if (target) {
+    const lastUser = manual ? await KV.get("MANUAL_TARGET_USER") : await KV.get("LAST_USER_ID");
+    if (lastUser) await KV.delete("VERIFY_" + lastUser);
+    await copyMsg(target, chatId, messageId);
+    if (lastUser && await isBlacklisted(lastUser)) await send(OWNER_ID, "⚠️ 该用户已在黑名单，消息已发出。");
+  } else {
+    await send(OWNER_ID, "⚠️ 当前没有指定目标，点「📤 主动发消息」设置目标。");
+  }
+}
+
+// ==================== 12. 客户消息入口（私聊） ====================
+async function forwardClientMessage(chatId, userId, messageId) {
+  try {
+    const r = await tg("forwardMessage", {
+      chat_id: OWNER_ID, from_chat_id: chatId, message_id: messageId
+    });
+    const o = await r.json();
+    if (o.ok) {
+      const bid = o.result.message_id;
+      await KV.put(bid.toString(), chatId.toString(), { expirationTtl: TTL_1Y });
+      await KV.put("USER_" + bid, userId.toString(), { expirationTtl: TTL_1Y });
+      await KV.put("LAST_CHAT_ID", chatId.toString());
+      await KV.put("LAST_USER_ID", userId.toString());
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+async function handleClientMessage(chatId, userId, msg, text, messageId) {
+  const welcomeKey = "WELCOME_SENT_" + chatId;
+  const verifiedKey = "VERIFIED_" + chatId;
+
+  const isStart = /^\/start(\s|$)/i.test(text || "");
+
+  if (isStart || !(await KV.get(welcomeKey))) {
+    const cfg = await getVerifyConfig();
+    if (cfg && cfg.enabled) {
+      if (isStart) {
+        await KV.delete(verifiedKey);
+        await KV.delete("FAIL_COUNT_" + chatId);
+      }
+      if (!(await KV.get(verifiedKey))) {
+        await KV.put("VERIFY_" + chatId, "WAIT");
+      }
+    }
+    await KV.put(welcomeKey, "1");
+    await KV.delete("FAIL_COUNT_" + chatId);
+
+    await sendWelcome(chatId);
+    await sleep(800);
+    await showReplyKeyboard(chatId);
+
+    if (CURRENT_CTX && CURRENT_CTX.waitUntil) {
+      CURRENT_CTX.waitUntil(sendOrUpdateProfile(msg.from));
+    } else {
+      await sendOrUpdateProfile(msg.from);
+    }
+    return;
+  }
+
+  if (CURRENT_CTX && CURRENT_CTX.waitUntil) {
+    CURRENT_CTX.waitUntil(sendOrUpdateProfile(msg.from));
+  } else {
+    await sendOrUpdateProfile(msg.from);
+  }
+
+  const verifyState = await KV.get("VERIFY_" + chatId);
+
+  if (await isBlacklisted(userId)) {
+    await handleNodeFlow(chatId, text);
+    return;
+  }
+
+  await forwardClientMessage(chatId, userId, messageId);
+
+  if (verifyState == "WAIT") {
+    const cfgV = await getVerifyConfig();
+
+    if (!cfgV || !cfgV.enabled) {
+      if (await handleAutoReplyFlow(chatId, text)) return;
+      await KV.delete("VERIFY_" + chatId);
+      await KV.put(verifiedKey, "1");
+      return;
+    }
+
+    if (text === cfgV.answer) {
+      await KV.delete("VERIFY_" + chatId);
+      await KV.put(verifiedKey, "1");
+      await KV.delete("FAIL_COUNT_" + chatId);
+
+      let passIds = cfgV.pass_node_ids || [];
+      if (!passIds.length && cfgV.pass_node) passIds = [cfgV.pass_node];
+      const validIds = [];
+      for (const id of passIds) { if (await getNode(id)) validIds.push(id); }
+
+      const kbRows = validIds.length ? await buildWelcomeKeyboard(validIds) : [];
+      let msgText;
+      if (cfgV.pass_msg) msgText = cfgV.pass_msg;
+      else if (kbRows.length) msgText = "✅ 验证通过！请选择：";
+      else msgText = "✅ 验证通过！";
+
+      const extra = {};
+      if (kbRows.length) extra.reply_markup = { inline_keyboard: kbRows };
+      await send(chatId, msgText, extra);
+      return;
+    }
+
+    if (await handleAutoReplyFlow(chatId, text)) return;
+
+    const failList = cfgV.fail_msgs || [];
+    const cnt = parseInt(await KV.get("FAIL_COUNT_" + chatId) || "0");
+    if (cnt < failList.length) {
+      const it = failList[cnt];
+      if (typeof it === "string") await send(chatId, it);
+      else if (it && it.type === "copy" && it.chat_id && it.message_id) {
+        await copyMsg(chatId, it.chat_id, it.message_id);
+      }
+    } else {
+      await send(chatId, cfgV.fail_msg || "❌ 验证失败，请重新输入！");
+    }
+    await KV.put("FAIL_COUNT_" + chatId, (cnt + 1).toString(), { expirationTtl: 3600 });
+    return;
+  }
+
+  if (await handleNodeFlow(chatId, text)) return;
+}
+
+// ==================== 12.5 群聊消息入口 ====================
+async function handleGroupMessage(chatId, userId, msg, text, messageId, byReply) {
+  let fromUser = msg.from;
+  if (msg.sender_chat) {
+    fromUser = {
+      first_name: msg.sender_chat.title || "匿名",
+      last_name: "",
+      username: msg.sender_chat.username || ""
+    };
+  }
+  await sendOrUpdateGroupProfile(msg.chat, fromUser);
+
+  try {
+    const r = await tg("copyMessage", {
+      chat_id: OWNER_ID,
+      from_chat_id: chatId,
+      message_id: messageId
+    });
+    const o = await r.json();
+    if (o.ok) {
+      const bid = o.result.message_id;
+      await KV.put(bid.toString(), chatId.toString(), { expirationTtl: TTL_1Y });
+      await KV.put("USER_" + bid, userId.toString(), { expirationTtl: TTL_1Y });
+      await KV.put("LAST_CHAT_ID", chatId.toString());
+      await KV.put("LAST_USER_ID", userId.toString());
+    }
+  } catch (e) {}
+
+  const clean = stripBotMention(text);
+  const lower = clean.toLowerCase();
+  const welcomeKey = "GROUP_WELCOME_SENT_" + chatId + "_" + userId;
+
+  if (!byReply && (lower === "/start" || lower === "/menu")) {
+    await KV.put(welcomeKey, "1");
+    await sendGroupWelcome(chatId, msg.from, messageId);
+    await showReplyKeyboard(chatId, true);
+    return;
+  }
+
+  if (byReply) {
+    if (clean) {
+      if (await handleAutoReplyFlow(chatId, clean, messageId)) return;
+      if (await handleNodeFlow(chatId, clean, messageId)) return;
+    }
+    return;
+  }
+  if (clean) {
+    if (await handleAutoReplyFlow(chatId, clean, messageId)) { await KV.put(welcomeKey, "1"); return; }
+    if (await handleNodeFlow(chatId, clean, messageId)) { await KV.put(welcomeKey, "1"); return; }
+  }
+
+  if (!(await KV.get(welcomeKey))) {
+    await KV.put(welcomeKey, "1");
+    await sendGroupWelcome(chatId, msg.from, messageId);
+    return;
+  }
+}
+
+// ==================== 12.8 Guest Chat Mode 入口 ====================
+function escHtml(s) {
+  return String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+async function handleGuestMessage(guest) {
+  const user = guest.from || {};
+  const userId = user.id;
+  const chat = guest.chat || {};
+  const rawText = (guest.text || guest.caption || "").trim();
+
+  const contentText = rawText.replace(new RegExp("@" + BOT_USERNAME, "ig"), "").trim();
+
+  if (await isBBL(userId) || await isBlacklisted(userId)) return;
+
+  try {
+    let logs = await getProp("GUEST_LOGS", []);
+    logs.unshift({
+     time: new Date().toISOString(), 
+      userId: userId,
+      userName: ((user.first_name || "") + (user.last_name ? " " + user.last_name : "")).trim(),
+      username: user.username ? "@" + user.username : "无",
+      chatTitle: chat.title || "未知群组",
+      chatUsername: chat.username ? "@" + chat.username : "",      
+      chatId: chat.id,
+      chatIsForum: !!chat.is_forum,
+      text: contentText || "(仅@bot)"
+    });
+    if (logs.length > 50) logs.pop();
+    await setProp("GUEST_LOGS", logs);
+  } catch (e) {}
+
+  if (contentText) {
+    await forwardGuestToOwner(guest, contentText);
+    return;
+  }
+
+  const rawReplyText = await KV.get("GUEST_REPLY");
+  if (!rawReplyText) {
+    await forwardGuestToOwner(guest, "");
+    return;
+  }
+
+  const guestButtons = await getProp("GUEST_BUTTONS", []);
+  const guestLayout = await KV.get("GUEST_LAYOUT") || "1";
+  const media = await getProp("GUEST_MEDIA", null);
+
+  const _fullName = ((user.first_name || "") + (user.last_name ? " " + user.last_name : "")).trim();
+  const _userName = user.username ? "@" + user.username : "";
+  const guestReplyText = rawReplyText
+    .replace(/\{name\}/g,     escHtml(_fullName))
+    .replace(/\{username\}/g, escHtml(_userName))
+    .replace(/\{id\}/g,       String(userId || ""))
+    .replace(/\{chatid\}/g,   String(chat.id || ""))
+    .replace(/\{chatname\}/g, escHtml(chat.title || ""));
+
+  const items = [];
+  guestButtons.forEach(b => {
+    items.push({ text: b.text, url: b.url, style: b.style || undefined });
+  });
+  const rows = applyLayout(items, parseLayout(guestLayout, "1"));
+  const replyMarkup = rows.length ? { inline_keyboard: rows } : undefined;
+
+  let resultPayload;
+  if (media && media.type === "photo") {
+    resultPayload = {
+      type: "photo", id: "1",
+      photo_file_id: media.file_id,
+      caption: guestReplyText,
+      parse_mode: "HTML",
+      reply_markup: replyMarkup
+    };
+  } else if (media && media.type === "video") {
+    resultPayload = {
+      type: "video", id: "1",
+      video_file_id: media.file_id,
+      title: "点击播放视频",
+      mime_type: "video/mp4",
+      caption: guestReplyText,
+      parse_mode: "HTML",
+      reply_markup: replyMarkup
+    };
+  } else {
+    resultPayload = {
+      type: "article", id: "1",
+      title: "点击发送",
+      input_message_content: { message_text: guestReplyText, parse_mode: "HTML" },
+      reply_markup: replyMarkup
+    };
+  }
+
+  const gRes = await fetch("https://api.telegram.org/bot" + TOKEN + "/answerGuestQuery", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      guest_query_id: guest.guest_query_id,
+      result: JSON.stringify(resultPayload)
+    })
+  });
+  const gData = await gRes.json();
+  if (!gData.ok) {
+    console.error("❌ answerGuestQuery 失败:", gData.description);
+    try { await send(OWNER_ID, "❌ Guest 回复失败: " + gData.description); } catch (e) {}
+  }
+}
+
+async function forwardGuestToOwner(guest, contentText) {
+  const user = guest.from || {};
+  const chat = guest.chat || {};
+  const userId = user.id;
+  const fullName = ((user.first_name || "") + (user.last_name ? " " + user.last_name : "")).trim();
+  const uname = user.username ? "@" + user.username : "未设置";
+
+  const guestData = {
+    qid: guest.guest_query_id,
+    userId: userId,
+    userName: fullName,
+    username: uname,
+    chatId: chat.id,
+    chatTitle: chat.title || "",
+    rawText: contentText,
+    ts: Date.now()
+  };
+  const guestDataStr = JSON.stringify(guestData);
+  const TTL = 7 * 24 * 3600;
+
+  let mediaMsgId = 0;
+  let sent = null;
+  if (guest.photo && guest.photo.length) {
+    sent = await tg("sendPhoto", { chat_id: OWNER_ID, photo: guest.photo[guest.photo.length - 1].file_id });
+  } else if (guest.video) {
+    sent = await tg("sendVideo", { chat_id: OWNER_ID, video: guest.video.file_id });
+  } else if (guest.animation) {
+    sent = await tg("sendAnimation", { chat_id: OWNER_ID, animation: guest.animation.file_id });
+  } else if (guest.document) {
+    sent = await tg("sendDocument", { chat_id: OWNER_ID, document: guest.document.file_id });
+  } else if (guest.sticker) {
+    sent = await tg("sendSticker", { chat_id: OWNER_ID, sticker: guest.sticker.file_id });
+  } else if (guest.voice) {
+    sent = await tg("sendVoice", { chat_id: OWNER_ID, voice: guest.voice.file_id });
+  } else if (guest.audio) {
+    sent = await tg("sendAudio", { chat_id: OWNER_ID, audio: guest.audio.file_id });
+  } else if (guest.video_note) {
+    sent = await tg("sendVideoNote", { chat_id: OWNER_ID, video_note: guest.video_note.file_id });
+  }
+  if (sent) {
+    try {
+      const o = await sent.json();
+      if (o.ok) mediaMsgId = o.result.message_id;
+      else console.error("❌ 媒体转发失败:", o.description);
+    } catch (e) {}
+  }
+
+  const msgTime = guest.date ? new Date(guest.date * 1000).toISOString() : "";
+  let t = "📨 <b>Guest 新消息</b>\n\n";
+  t += "👤 姓名：" + escHtml(fullName || "未知") + "\n";
+  t += "🆔 用户ID：<code>" + userId + "</code>\n";
+  t += "📱 用户名：" + escHtml(uname) + "\n";
+  t += "👥 群&名称：" + escHtml(chat.title || "私聊") + "\n";
+  t += "📢 群&用户名：" + (chat.username ? "@" + escHtml(chat.username) : "未设置") + "\n";
+  t += "🆔 群&名ID：<code>" + (chat.id || "") + "</code>\n";
+  if (chat.is_forum) t += "🧵 类型：论坛群（Topics）\n";
+
+if (guest.reply_to_message) {
+  const rt = guest.reply_to_message;
+  const rtText = (rt.text || rt.caption || "").trim();
+  const rtFrom = rt.from
+    ? ((rt.from.first_name || "") + (rt.from.last_name ? " " + rt.from.last_name : "")).trim()
+    : "未知";
+  t += "\n↩️ <b>回复了 " + escHtml(rtFrom) + " 的消息：</b>\n";
+  t += "<blockquote>" + escHtml(rtText.substring(0, 80) || "[媒体]") + "</blockquote>\n";
+}
+
+const displayText = contentText.length > 1500 ? contentText.substring(0, 1500) + "…（已截断）" : contentText;
+t += "\n💬 内容：\n" + (displayText ? escHtml(displayText) : "<i>（用户仅 @bot，无文本）</i>") + "\n";
+t += "\n📌 <b>直接回复此消息，即可回复到该群</b>";
+
+const btnKey = "g" + Date.now().toString(36) + Math.random().toString(36).substring(2, 6);
+await KV.put("GUESTBTN_" + btnKey, "off", { expirationTtl: TTL });
+
+const r2 = await tg("sendMessage", {
+  chat_id: OWNER_ID,
+  text: t,
+  parse_mode: "HTML",
+  reply_markup: {
+    inline_keyboard: [[
+      { text: "🔘 加上按钮：关", callback_data: "gbtn:" + btnKey }
+    ]]
+  }
+});
+const o2 = await r2.json();
+if (!o2.ok) return;
+const cardMsgId = o2.result.message_id;
+
+await KV.put("GUESTQ_" + cardMsgId, guestDataStr, { expirationTtl: TTL });
+await KV.put("GUESTBTNMAP_" + cardMsgId, btnKey, { expirationTtl: TTL });
+if (mediaMsgId) {
+  await KV.put("GUESTQ_" + mediaMsgId, guestDataStr, { expirationTtl: TTL });
+  await KV.put("GUESTBTNMAP_" + mediaMsgId, btnKey, { expirationTtl: TTL });
+}
+}
+async function handleGuestFormatHelp(cb) {
+  const chatId = cb.message.chat.id;
+  const tip =
+    "<b>💡 格式说明（点击标签代码整段复制，粘贴后填入你的内容）：</b>\n" +
+    "• 加粗：<code>&lt;b&gt; &lt;/b&gt;</code>\n" +
+    "• 等宽：<code>&lt;code&gt; &lt;/code&gt;</code>\n" +
+    "• 斜体：<code>&lt;i&gt; &lt;/i&gt;</code>\n" +
+    "• 删除线：<code>&lt;s&gt; &lt;/s&gt;</code>\n" +
+    "• 下划线：<code>&lt;u&gt; &lt;/u&gt;</code>\n" +
+    "• 剧透：<code>&lt;tg-spoiler&gt; &lt;/tg-spoiler&gt;</code>\n" +
+    "• 引用块：<code>&lt;blockquote&gt; &lt;/blockquote&gt;</code>\n" +
+    "• <b>链接</b>：<code>&lt;a href=\"https://example.com\"&gt;点我&lt;/a&gt;</code>\n\n" +
+    "<b>可用占位符</b>（点击可整段复制）：\n" +
+    "• <code>&lt;code&gt;{name}&lt;/code&gt;</code> — 触发者姓名\n" +
+    "• <code>&lt;code&gt;{username}&lt;/code&gt;</code> — 触发者用户名\n" +
+    "• <code>&lt;code&gt;{id}&lt;/code&gt;</code> — 触发者用户 ID\n" +
+    "• <code>&lt;code&gt;{chatname}&lt;/code&gt;</code> — 群名\n" +
+    "• <code>&lt;code&gt;{chatid}&lt;/code&gt;</code> — 群 ID\n\n" +
+    "<b>完整示例（点一下整段复制）：</b>\n" +
+    "<code>&lt;b&gt;你好 {name}！&lt;/b&gt;\n" +
+    "你在「{chatname}」群\n" +
+    "群ID：&lt;code&gt;{chatid}&lt;/code&gt;\n" +
+    "你的ID：&lt;code&gt;{id}&lt;/code&gt;\n" +
+    "用户名：{username}\n\n" +
+    "👉 点这里：&lt;a href=\"https://example.com\"&gt;官网链接&lt;/a&gt;</code>\n\n" +
+    "📌 直接回复上面那条 Guest 卡片即可，格式会自动替换。";
+  await send(chatId, tip, { parse_mode: "HTML" });
+  await answerCb(cb.id, "已发送格式说明");
+}
+async function handleGuestButtonToggle(cb) {
+  const chatId = cb.message.chat.id;
+  const msgId = cb.message.message_id;
+
+  if (cb.from.id != OWNER_ID) {
+    return await answerCb(cb.id, "无权操作");
+  }
+
+  const btnKey = cb.data.substring(5);
+  const cur = await KV.get("GUESTBTN_" + btnKey) || "off";
+  const next = cur === "on" ? "off" : "on";
+  await KV.put("GUESTBTN_" + btnKey, next, { expirationTtl: 7 * 24 * 3600 });
+
+  await editMarkup(chatId, msgId, [[{
+    text: next === "on" ? "🔘 加上按钮：开" : "🔘 加上按钮：关",
+    callback_data: "gbtn:" + btnKey
+  }]]);
+
+  await answerCb(cb.id, next === "on" ? "✅ 回复时将带上按钮" : "已关闭，回复不带按钮");
+}
+async function handleOwnerGuestReply(ownerChatId, msg, gd, replyToMsgId) {
+  const rawText = msg.text || msg.caption || "";
+
+  const _esc = (s) => String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+
+  const text = rawText
+    .replace(/\{name\}/g,     _esc(gd.userName || ""))
+    .replace(/\{username\}/g, _esc(gd.username || ""))
+    .replace(/\{id\}/g,       String(gd.userId || ""))
+    .replace(/\{chatid\}/g,   String(gd.chatId || ""))
+    .replace(/\{chatname\}/g, _esc(gd.chatTitle || ""));
+
+  let resultPayload;
+
+  if (msg.photo && msg.photo.length) {
+    resultPayload = {
+      type: "photo", id: "1",
+      photo_file_id: msg.photo[msg.photo.length - 1].file_id
+    };
+    if (text) { resultPayload.caption = text; resultPayload.parse_mode = "HTML"; }
+  } else if (msg.video) {
+    resultPayload = {
+      type: "video", id: "1",
+      video_file_id: msg.video.file_id,
+      title: "点击播放视频",
+      mime_type: msg.video.mime_type || "video/mp4"
+    };
+    if (text) { resultPayload.caption = text; resultPayload.parse_mode = "HTML"; }
+  } else if (msg.document) {
+    resultPayload = {
+      type: "document", id: "1",
+      document_file_id: msg.document.file_id,
+      title: msg.document.file_name || "文件"
+    };
+    if (msg.document.mime_type) resultPayload.mime_type = msg.document.mime_type;
+    if (text) { resultPayload.caption = text; resultPayload.parse_mode = "HTML"; }
+  } else if (msg.animation) {
+    resultPayload = { type: "gif", id: "1", gif_file_id: msg.animation.file_id };
+    if (text) { resultPayload.caption = text; resultPayload.parse_mode = "HTML"; }
+  } else if (msg.audio) {
+    resultPayload = { type: "audio", id: "1", audio_file_id: msg.audio.file_id };
+    if (text) { resultPayload.caption = text; resultPayload.parse_mode = "HTML"; }
+  } else if (text) {
+    resultPayload = {
+      type: "article", id: "1",
+      title: "点击发送",
+      input_message_content: { message_text: text, parse_mode: "HTML" }
+    };
+  } else {
+    await send(ownerChatId, "⚠️ 未识别到可发送的内容。");
+    return;
+  }
+
+  try {
+    const btnKey = await KV.get("GUESTBTNMAP_" + replyToMsgId);
+    if (btnKey) {
+      const state = await KV.get("GUESTBTN_" + btnKey);
+      if (state === "on") {
+        const guestButtons = await getProp("GUEST_BUTTONS", []);
+        if (guestButtons.length) {
+          const guestLayout = await KV.get("GUEST_LAYOUT") || "1";
+          const items = guestButtons.map(b => ({ text: b.text, url: b.url, style: b.style || undefined }));
+          const rows = applyLayout(items, parseLayout(guestLayout, "1"));
+          if (rows.length) resultPayload.reply_markup = { inline_keyboard: rows };
+        }
+      }
+    }
+  } catch (e) {}
+
+  const gRes = await fetch("https://api.telegram.org/bot" + TOKEN + "/answerGuestQuery", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      guest_query_id: gd.qid,
+      result: JSON.stringify(resultPayload)
+    })
+  });
+  const gData = await gRes.json();
+  if (!gData.ok) {
+    try { await send(ownerChatId, "❌ Guest 回复失败：" + gData.description); } catch (e) {}
+  } else {
+    try { await send(ownerChatId, "✅ 已回复到「" + (gd.chatTitle || "群") + "」"); } catch (e) {}
+  }
+}
+
+// ==================== 13. 极速 /start 路径 ====================
+async function fastStart(chatId, userId, msg) {
+  // 一次性并行读欢迎语所有依赖
+  const [baseChat, baseMsgId, menu, nodes] = await Promise.all([
+    KV.get("WELCOME_CHAT_ID"),
+    KV.get("WELCOME_MESSAGE_ID"),
+    getMenu(),
+    getNodes()
+  ]);
+
+  // 组装内联按钮
+  const ids = menu.welcomeNodeIds || [];
+  const layout = parseLayout(menu.welcomeLayout, "1");
+  const inlineItems = [];
+  for (const id of ids) {
+    const n = nodes.find(x => x.id === id);
+    if (n) inlineItems.push({ text: n.name, callback_data: "entry:" + n.id, style: n.style || undefined });
+  }
+  const inlineRows = applyLayout(inlineItems, layout);
+
+  // 组装键盘
+  const kbIds = menu.replyKeyboardIds || [];
+  const kbLayout = parseLayout(menu.replyKeyboardLayout, "3");
+  const kbItems = [];
+  for (const id of kbIds) {
+    const n = nodes.find(x => x.id === id);
+    if (n) kbItems.push({ text: n.name });
+  }
+  const kbRows = applyLayout(kbItems, kbLayout);
+  const kbHint = menu.replyKeyboardHint || "请选择您需要的服务：";
+
+  // 并行：欢迎语 + 键盘（同时发出）
+  const sendWelcomeTask = (baseChat && baseMsgId)
+    ? copyMsg(chatId, baseChat, baseMsgId).then(async r => {
+        let o;
+        try { o = await r.json(); } catch (e) { o = { ok: false }; }
+        if (o.ok) {
+          if (inlineRows.length) await editMarkup(chatId, o.result.message_id, inlineRows);
+        } else {
+          await tg("sendMessage", {
+            chat_id: chatId,
+            text: "✨ 欢迎联系客服！请点击下方按钮：",
+            reply_markup: inlineRows.length ? { inline_keyboard: inlineRows } : undefined
+          });
+        }
+      })
+    : tg("sendMessage", {
+        chat_id: chatId,
+        text: "✨ 欢迎联系客服！请点击下方按钮：",
+        reply_markup: inlineRows.length ? { inline_keyboard: inlineRows } : undefined
+      });
+
+  const sendKbTask = kbIds.length
+    ? tg("sendMessage", {
+        chat_id: chatId,
+        text: kbHint,
+        reply_markup: { keyboard: kbRows, resize_keyboard: true }
+      })
+    : Promise.resolve();
+
+  await Promise.all([sendWelcomeTask, sendKbTask]);
+
+  // 其他全部后台（不阻塞欢迎语）
+  if (CURRENT_CTX && CURRENT_CTX.waitUntil) {
+    CURRENT_CTX.waitUntil((async () => {
+      try {
+        // 记录用户到列表
+        let allUserIds = await getProp("ALL_USER_IDS", []);
+        if (allUserIds.indexOf(userId) === -1) {
+          allUserIds.push(userId);
+          if (allUserIds.length > 1000) allUserIds = allUserIds.slice(-1000);
+          await setProp("ALL_USER_IDS", allUserIds);
+        }
+        // 资料卡
+        await sendOrUpdateProfile(msg.from);
+        // 验证状态
+        // ★ 修复：/start 精确匹配时强制重验证（与 handleClientMessage 行为一致）
+        const cfg = await getVerifyConfig();
+        if (cfg && cfg.enabled) {
+          const verifiedKey = "VERIFIED_" + chatId;
+          await KV.delete(verifiedKey);
+          await KV.delete("FAIL_COUNT_" + chatId);
+          await KV.put("VERIFY_" + chatId, "WAIT", { expirationTtl: 3600 });
+        }
+        // 标记已欢迎
+        await KV.put("WELCOME_SENT_" + chatId, "1");
+      } catch (e) {}
+    })());
+  }
+}
+
+// ==================== 全员广播执行（启动器） ====================
+async function executeBroadcast(adminChatId, origin) {
+  let bcTemp;
+  try {
+    const raw = await KV.get("BROADCAST_TEMP");
+    if (!raw) return await send(adminChatId, "❌ 找不到广播缓存，可能已过期，请重新发起。");
+    bcTemp = JSON.parse(raw);
+  } catch (e) { return await send(adminChatId, "❌ 读取广播数据失败。"); }
+  
+  const userIds = await getProp("ALL_USER_IDS", []);
+  if (!userIds.length) return await send(adminChatId, "⚠️ 没有找到任何可发送的用户。");
+
+  const task = {
+    chat_id: bcTemp.chat_id,
+    message_id: bcTemp.message_id,
+    buttons: bcTemp.buttons || [],
+    user_ids: userIds,
+    current_index: 0,
+    status: "running",
+    success: 0,
+    fail: 0,
+    admin_chat_id: adminChatId,
+    created_at: Date.now()
+  };
+  
+  await KV.put("BROADCAST_TASK", JSON.stringify(task));
+  await KV.delete("BROADCAST_TEMP");
+  
+  await send(adminChatId, `🚀 <b>广播任务已启动</b>\n\n目标人数：${userIds.length} 人\n系统将在后台自动分批发送，发送完成后会在此通知您。`, { parse_mode: "HTML" });
+
+  if (CURRENT_CTX && CURRENT_CTX.waitUntil) {
+    CURRENT_CTX.waitUntil(runBroadcastLoop(origin, null, CURRENT_CTX));
+  }
+}
+
+// ==================== 广播循环接力核心 ====================
+async function runBroadcastLoop(origin, env, ctx) {
+  let taskStr = await KV.get("BROADCAST_TASK");
+  if (!taskStr) return;
+  let task = JSON.parse(taskStr);
+  if (task.status !== "running") return;
+
+  const START_TIME = Date.now();
+  const MAX_TIME = 25000; // 25秒极限
+  const extra = task.buttons && task.buttons.length ? { reply_markup: { inline_keyboard: task.buttons } } : {};
+
+  while (task.current_index < task.user_ids.length) {
+    if (Date.now() - START_TIME > MAX_TIME) {
+      await KV.put("BROADCAST_TASK", JSON.stringify(task));
+      // ★ 修复：自调用用 INTERNAL_SECRET（原本用 TOKEN，WEBHOOK_SECRET 一设就 403）
+      // ★ 修复：加 catch，接力失败时把 task 标记为 failed 并通知老板
+      ctx.waitUntil(
+        fetch(origin + "/api/broadcast_loop", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Internal-Token": INTERNAL_SECRET || TOKEN
+          }
+        }).then(r => {
+          if (!r.ok) throw new Error("relay failed: HTTP " + r.status);
+        }).catch(async (err) => {
+          try {
+            task.status = "failed";
+            await KV.put("BROADCAST_TASK", JSON.stringify(task));
+            await send(task.admin_chat_id, "❌ 广播中断（接力失败）：" + err.toString());
+          } catch (ee) {}
+        })
+      );
+      return; 
+    }
+
+    const uid = task.user_ids[task.current_index];
+    try {
+      const res = await copyMsg(uid, task.chat_id, task.message_id, extra);
+      const obj = await res.json();
+      if (obj.ok) task.success++; else task.fail++;
+    } catch (e) { task.fail++; }
+    
+    task.current_index++;
+    await new Promise(r => setTimeout(r, 50)); // 必须延时50ms防限流
+  }
+
+  task.status = "completed";
+  await KV.put("BROADCAST_TASK", JSON.stringify(task));
+  await send(task.admin_chat_id, `✅ <b>全员广播已完成！</b>\n\n🟢 成功：${task.success} 人\n🔴 失败：${task.fail} 人（可能拉黑了机器人）`, { parse_mode: "HTML" });
+  await KV.delete("BROADCAST_TASK");
+}
+
+// ==================== 14. 核心路由 handleUpdate ====================
+async function handleUpdate(update) {
+  // Guest Chat Mode
+  if (update.guest_message) {
+    await handleGuestMessage(update.guest_message);
+    return;
+  }
+
+  if (update.callback_query) {
+    if (update.callback_query.from && await isBBL(update.callback_query.from.id)) return;
+    await handleCallbackQuery(update.callback_query);
+    return;
+  }
+
+  if (!update.message) return;
+
+  const msg = update.message;
+  if (msg.from && msg.from.is_bot) {
+  const fakeBots = [1087968824, 136817688];
+  if (!fakeBots.includes(msg.from.id)) return;
+}
+
+  const chatId = msg.chat.id;
+  const userId = msg.from.id;
+  const type = msg.chat.type;
+  const text = (msg.text || msg.caption || "").trim();
+  const messageId = msg.message_id;
+
+  if (await isBBL(userId)) return;
+
+  // 老板私聊
+  if (userId == OWNER_ID && type == "private") {
+    await handleOwnerMessage(chatId, userId, msg, text, messageId);
+    return;
+  }
+
+  // 客户私聊
+  if (type == "private" && userId != OWNER_ID) {
+    // ★ /start 走极速路径
+    if (text === "/start") {
+      await fastStart(chatId, userId, msg);
+      return;
+    }
+    let allUserIds = await getProp("ALL_USER_IDS", []);
+    if (allUserIds.indexOf(userId) === -1) {
+      allUserIds.push(userId);
+      if (allUserIds.length > 1000) allUserIds = allUserIds.slice(-1000);
+      await setProp("ALL_USER_IDS", allUserIds);
+    }
+    await handleClientMessage(chatId, userId, msg, text, messageId);
+    return;
+  }
+
+  // 群聊
+  if (type == "group" || type == "supergroup") {
+    if (await isBBL(chatId) || await isBlacklisted(chatId)) return;
+    if (await isBotTriggered(msg, text)) {
+      const byReply = !isBotMentioned(msg, text);
+      await handleGroupMessage(chatId, userId, msg, text, messageId, byReply);
+    }
+    return;
+  }
+}
